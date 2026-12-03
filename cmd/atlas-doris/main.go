@@ -17,7 +17,7 @@ import (
 )
 
 // Version is the semantic version reported by atlas-doris.
-var Version = "v0.3.0"
+var Version = "v0.3.1"
 
 var exitFunc = os.Exit
 

@@ -980,9 +980,9 @@ func TestReorderFlagsFirst_PreservesTerminator(t *testing.T) {
 func TestCLI_Stage1B_RepeatableToAndV030(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. Version must report v0.3.0
-	if out, errOut, code := runCLI(ctx, "version"); code != 0 || strings.TrimSpace(out) != "atlas-doris v0.3.0" {
-		t.Fatalf("expected 'atlas-doris v0.3.0', got out=%q err=%q code=%d", out, errOut, code)
+	// 1. Version must report v0.3.1
+	if out, errOut, code := runCLI(ctx, "version"); code != 0 || strings.TrimSpace(out) != "atlas-doris v0.3.1" {
+		t.Fatalf("expected 'atlas-doris v0.3.1', got out=%q err=%q code=%d", out, errOut, code)
 	}
 
 	tmpDir := t.TempDir()

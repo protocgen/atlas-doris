@@ -856,11 +856,27 @@ type Statement struct {
 	AfterColumn    string
 	DropColumnName string
 	Index          *IndexDef
-	DropIndexName  string
-	Properties     []Property
-	View           *ViewDef
-	Platform       *PlatformObject
-	RawSQL         string
+	// Indexes lists every index an ALTER TABLE ... ADD INDEX statement adds, in order, when
+	// it adds more than one ("ADD INDEX a (...), ADD INDEX b (...)"). Index is always the
+	// first. Callers that handle every added index use AddedIndexes.
+	Indexes       []*IndexDef
+	DropIndexName string
+	Properties    []Property
+	View          *ViewDef
+	Platform      *PlatformObject
+	RawSQL        string
+}
+
+// AddedIndexes returns every index an ALTER TABLE ... ADD INDEX statement adds, in order:
+// Indexes when set, otherwise the single Index. It is empty for other statements.
+func (st Statement) AddedIndexes() []*IndexDef {
+	if len(st.Indexes) > 0 {
+		return st.Indexes
+	}
+	if st.Index != nil {
+		return []*IndexDef{st.Index}
+	}
+	return nil
 }
 
 // SQL renders the canonical SQL text for this statement (including trailing semicolon).
@@ -902,8 +918,12 @@ func (st Statement) SQL() string {
 			return fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s%s;", st.TargetTable, FormatColumnDef(st.Column), posClause)
 		}
 	case StmtAlterTableAddIndex:
-		if st.Index != nil {
-			return fmt.Sprintf("ALTER TABLE %s ADD %s;", st.TargetTable, FormatIndexDefInline(st.Index))
+		if added := st.AddedIndexes(); len(added) > 0 {
+			clauses := make([]string, len(added))
+			for i, idx := range added {
+				clauses[i] = "ADD " + FormatIndexDefInline(idx)
+			}
+			return fmt.Sprintf("ALTER TABLE %s %s;", st.TargetTable, strings.Join(clauses, ", "))
 		}
 	case StmtAlterTableDropIndex:
 		return fmt.Sprintf("ALTER TABLE %s DROP INDEX %s;", st.TargetTable, st.DropIndexName)

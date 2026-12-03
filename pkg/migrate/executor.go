@@ -19,7 +19,7 @@ import (
 )
 
 // OperatorVersion is recorded in atlas_schema_revisions.operator_version.
-const OperatorVersion = "atlas-doris/v0.3.0"
+const OperatorVersion = "atlas-doris/v0.3.1"
 
 // DefaultLegacyRevisionsTable is the pre-Atlas tenant-worker revisions table checked
 // during scoped cutover when atlas_schema_revisions has no rows for the chain scope.

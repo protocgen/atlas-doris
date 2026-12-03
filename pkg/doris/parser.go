@@ -183,16 +183,28 @@ func ApplyStatement(s *Schema, st Statement) error {
 		if !ok {
 			return fmt.Errorf("ALTER TABLE ADD INDEX target %q does not exist", st.TargetTable)
 		}
-		if st.Index == nil {
+		added := st.AddedIndexes()
+		if len(added) == 0 {
 			return fmt.Errorf("ALTER TABLE ADD INDEX has nil IndexDef")
 		}
-		for i, idx := range tbl.Indexes {
-			if idx.Name == st.Index.Name {
-				tbl.Indexes[i] = st.Index.Clone()
-				return nil
+		// Validate every entry before changing the table, so a bad entry can't leave it
+		// half-updated.
+		for _, add := range added {
+			if add == nil {
+				return fmt.Errorf("ALTER TABLE ADD INDEX has nil IndexDef")
 			}
 		}
-		tbl.Indexes = append(tbl.Indexes, st.Index.Clone())
+	nextIndex:
+		for _, add := range added {
+			for i, idx := range tbl.Indexes {
+				// Doris compares index names case-insensitively within a table.
+				if strings.EqualFold(idx.Name, add.Name) {
+					tbl.Indexes[i] = add.Clone()
+					continue nextIndex
+				}
+			}
+			tbl.Indexes = append(tbl.Indexes, add.Clone())
+		}
 		return nil
 
 	case StmtAlterTableDropIndex:
@@ -655,6 +667,50 @@ func parseBuildIndex(stmt string) (Statement, error) {
 	}, nil
 }
 
+// parseAddIndexClauses parses the text after "ALTER TABLE <t> ADD INDEX". Doris accepts several
+// ADD INDEX clauses in one statement ("ADD INDEX a (x) USING INVERTED, ADD INDEX b (y) USING
+// INVERTED"), which runs one schema-change job for all of them. Every clause after the first
+// must itself be ADD INDEX; other actions can't be combined with it here.
+//
+// The statement is applied with its raw SQL, so anything Doris would reject must fail here:
+// every comma-delimited span is kept (a trailing, leading, or doubled comma is an empty clause),
+// and index names are compared case-insensitively, as Doris compares them within a table.
+func parseAddIndexClauses(after string) ([]*IndexDef, error) {
+	if strings.TrimSpace(after) == "" {
+		return nil, fmt.Errorf("missing index definition")
+	}
+	spans, ok := splitTopLevelDDLItemSpans(after)
+	if !ok {
+		return nil, fmt.Errorf("unbalanced parentheses, brackets, or quotes in %q", strings.TrimSpace(after))
+	}
+	indexes := make([]*IndexDef, 0, len(spans))
+	seen := make(map[string]struct{}, len(spans))
+	for i, span := range spans {
+		clause := strings.TrimSpace(after[span.start:span.end])
+		if clause == "" {
+			return nil, fmt.Errorf("clause %d is empty (stray comma)", i+1)
+		}
+		if i > 0 {
+			rest := consumePhraseCI(clause, "ADD", "INDEX")
+			if rest == clause {
+				return nil, fmt.Errorf("clause %d %q: only ADD INDEX clauses can follow ADD INDEX in one statement", i+1, clause)
+			}
+			clause = rest
+		}
+		idx, err := parseIndexDef("INDEX " + strings.TrimSpace(clause))
+		if err != nil {
+			return nil, err
+		}
+		key := strings.ToLower(idx.Name)
+		if _, dup := seen[key]; dup {
+			return nil, fmt.Errorf("index %s is added twice in one statement", idx.Name)
+		}
+		seen[key] = struct{}{}
+		indexes = append(indexes, idx)
+	}
+	return indexes, nil
+}
+
 func parseAlterTable(stmt string) (Statement, error) {
 	rest := consumePhraseCI(stmt, "ALTER", "TABLE")
 	rest = strings.TrimSpace(rest)
@@ -713,16 +769,20 @@ func parseAlterTable(stmt string) (Statement, error) {
 	}
 
 	if after := consumePhraseCI(afterTbl, "ADD", "INDEX"); after != afterTbl {
-		idx, err := parseIndexDef("INDEX " + strings.TrimSpace(after))
+		indexes, err := parseAddIndexClauses(after)
 		if err != nil {
 			return Statement{}, fmt.Errorf("ALTER TABLE %s ADD INDEX: %w", targetTable, err)
 		}
-		return Statement{
+		st := Statement{
 			Kind:        StmtAlterTableAddIndex,
 			TargetTable: targetTable,
-			Index:       idx,
+			Index:       indexes[0],
 			RawSQL:      stmt,
-		}, nil
+		}
+		if len(indexes) > 1 {
+			st.Indexes = indexes
+		}
+		return st, nil
 	}
 
 	if after := consumePhraseCI(afterTbl, "DROP", "INDEX"); after != afterTbl {

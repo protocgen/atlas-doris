@@ -118,3 +118,99 @@ func TestAlterTableAddIndexClausesAreValidated(t *testing.T) {
 		})
 	}
 }
+
+// Commas inside an index's own parentheses, PROPERTIES, or a quoted COMMENT are not clause
+// separators.
+func TestAlterTableAddIndexClausesKeepNestedCommas(t *testing.T) {
+	const alter = "ALTER TABLE internal.tenant_example.t " +
+		`ADD INDEX idx_ab (a, b) USING INVERTED PROPERTIES ("parser" = "english", "support_phrase" = "true"), ` +
+		"ADD INDEX idx_b (b) USING INVERTED COMMENT 'foo, ADD INDEX bar';"
+	stmts, err := doris.ParseStatements(multiIndexBase + alter)
+	if err != nil {
+		t.Fatalf("ParseStatements: %v", err)
+	}
+	added := stmts[len(stmts)-1].AddedIndexes()
+	if len(added) != 2 {
+		t.Fatalf("AddedIndexes = %v, want 2", added)
+	}
+	ab, b := added[0], added[1]
+	if ab.Name != "idx_ab" || strings.Join(ab.Columns, ",") != "a,b" || len(ab.Properties) != 2 ||
+		ab.Properties[0] != (doris.Property{Key: "parser", Value: "english"}) ||
+		ab.Properties[1] != (doris.Property{Key: "support_phrase", Value: "true"}) {
+		t.Fatalf("first index = %+v", ab)
+	}
+	if b.Name != "idx_b" || b.Comment != "foo, ADD INDEX bar" {
+		t.Fatalf("second index = %+v", b)
+	}
+}
+
+func TestAlterTableAddIndexRejectsWhatDorisRejects(t *testing.T) {
+	// The statement is applied with its raw SQL, so these must fail validation rather than
+	// at apply time on Doris.
+	for name, alter := range map[string]string{
+		"trailing comma":              "ALTER TABLE internal.tenant_example.t ADD INDEX idx_a (a) USING INVERTED,;",
+		"consecutive commas":          "ALTER TABLE internal.tenant_example.t ADD INDEX idx_a (a) USING INVERTED, , ADD INDEX idx_b (b) USING INVERTED;",
+		"leading comma":               "ALTER TABLE internal.tenant_example.t ADD INDEX , idx_a (a) USING INVERTED;",
+		"no index at all":             "ALTER TABLE internal.tenant_example.t ADD INDEX;",
+		"duplicate differing in case": "ALTER TABLE internal.tenant_example.t ADD INDEX idx_a (a) USING INVERTED, ADD INDEX IDX_A (b) USING INVERTED;",
+		"unbalanced parentheses":      "ALTER TABLE internal.tenant_example.t ADD INDEX idx_a (a USING INVERTED, ADD INDEX idx_b (b) USING INVERTED;",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := doris.ParseStatements(multiIndexBase + alter); err == nil {
+				t.Fatalf("ParseStatements(%q) succeeded, want an error", alter)
+			}
+		})
+	}
+}
+
+func TestApplyAddIndexMatchesNamesCaseInsensitively(t *testing.T) {
+	stmts, err := doris.ParseStatements(multiIndexBase +
+		"ALTER TABLE internal.tenant_example.t ADD INDEX idx_a (a) USING INVERTED;\n" +
+		"ALTER TABLE internal.tenant_example.t ADD INDEX IDX_A (b) USING INVERTED, ADD INDEX idx_b (b) USING INVERTED;")
+	if err != nil {
+		t.Fatalf("ParseStatements: %v", err)
+	}
+	replayed, err := doris.ReplayStatements(stmts)
+	if err != nil {
+		t.Fatalf("ReplayStatements: %v", err)
+	}
+	tbl, _ := replayed.TableByName(multiIndexTable)
+	if len(tbl.Indexes) != 2 || tbl.Indexes[0].Name != "IDX_A" || strings.Join(tbl.Indexes[0].Columns, ",") != "b" || tbl.Indexes[1].Name != "idx_b" {
+		t.Fatalf("indexes = %+v, want IDX_A replacing idx_a in place, then idx_b", tbl.Indexes)
+	}
+}
+
+func TestApplyAddIndexIsAtomicAndSQLFallsBack(t *testing.T) {
+	base, err := doris.ParseSchema(multiIndexBase)
+	if err != nil {
+		t.Fatalf("ParseSchema: %v", err)
+	}
+	const raw = "ALTER TABLE internal.tenant_example.t ADD INDEX idx_a (a) USING INVERTED, ADD INDEX idx_b (b) USING INVERTED"
+	st := doris.Statement{
+		Kind:        doris.StmtAlterTableAddIndex,
+		TargetTable: multiIndexTable,
+		Index:       &doris.IndexDef{Name: "idx_a", Columns: []string{"a"}, Using: "INVERTED"},
+		RawSQL:      raw,
+	}
+	st.Indexes = []*doris.IndexDef{st.Index, nil}
+
+	if err := doris.ApplyStatement(base, st); err == nil {
+		t.Fatal("ApplyStatement with a nil index succeeded, want an error")
+	}
+	if tbl, _ := base.TableByName(multiIndexTable); len(tbl.Indexes) != 0 {
+		t.Fatalf("a failed ApplyStatement left the table half-updated: %+v", tbl.Indexes)
+	}
+	if got := st.SQL(); got != raw+";" {
+		t.Fatalf("SQL() with a nil index = %q, want the RawSQL fallback", got)
+	}
+}
+
+func TestAddedIndexesIsEmptyForOtherStatements(t *testing.T) {
+	idx := &doris.IndexDef{Name: "idx_a", Columns: []string{"a"}}
+	for _, kind := range []doris.StatementKind{doris.StmtAlterTableDropIndex, doris.StmtBuildIndex, doris.StmtAlterTableAddColumn} {
+		st := doris.Statement{Kind: kind, Index: idx, Indexes: []*doris.IndexDef{idx}}
+		if got := st.AddedIndexes(); got != nil {
+			t.Errorf("%s: AddedIndexes = %v, want nil", kind, got)
+		}
+	}
+}

@@ -6,6 +6,7 @@ package doris
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -870,6 +871,9 @@ type Statement struct {
 // AddedIndexes returns every index an ALTER TABLE ... ADD INDEX statement adds, in order:
 // Indexes when set, otherwise the single Index. It is empty for other statements.
 func (st Statement) AddedIndexes() []*IndexDef {
+	if st.Kind != StmtAlterTableAddIndex {
+		return nil
+	}
 	if len(st.Indexes) > 0 {
 		return st.Indexes
 	}
@@ -918,7 +922,8 @@ func (st Statement) SQL() string {
 			return fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s%s;", st.TargetTable, FormatColumnDef(st.Column), posClause)
 		}
 	case StmtAlterTableAddIndex:
-		if added := st.AddedIndexes(); len(added) > 0 {
+		// A nil entry can't be rendered; fall back to RawSQL as a nil Index always has.
+		if added := st.AddedIndexes(); len(added) > 0 && !slices.Contains(added, nil) {
 			clauses := make([]string, len(added))
 			for i, idx := range added {
 				clauses[i] = "ADD " + FormatIndexDefInline(idx)

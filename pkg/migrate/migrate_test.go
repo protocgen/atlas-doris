@@ -1228,8 +1228,10 @@ type mockQuerier struct {
 	showState        string
 	showStateSeq     []string
 	showIndexName    string
-	showMsg          string
-	jobSeq           int
+	// showBlankIndexName reports an empty IndexName instead of the idx_mrn default.
+	showBlankIndexName bool
+	showMsg            string
+	jobSeq             int
 }
 
 func (m *mockQuerier) ExecContext(_ context.Context, query string, args ...any) (sql.Result, error) {
@@ -1342,7 +1344,7 @@ func (m *mockQuerier) QueryRowsContext(_ context.Context, query string, _ ...any
 			st = "FINISHED"
 		}
 		idxName := m.showIndexName
-		if idxName == "" {
+		if idxName == "" && !m.showBlankIndexName {
 			idxName = "idx_mrn"
 		}
 		return &mockQueryRows{

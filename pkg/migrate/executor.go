@@ -1255,14 +1255,32 @@ func isNonInternalCatalogTarget(targetTable, icebergCatalog string) bool {
 	return !strings.EqualFold(cat, "internal")
 }
 
+// statementIndexName names the index a statement's async job concerns. A statement that adds
+// several indexes (one schema-change job) is named by all of them, comma-joined. That name is
+// never used to filter SHOW ALTER TABLE COLUMN rows (only SHOW BUILD INDEX filters by index), and
+// on failure the index Doris reports takes precedence (see failedJobIndex).
 func statementIndexName(st doris.Statement) string {
 	if st.DropIndexName != "" {
 		return st.DropIndexName
 	}
-	if st.Index != nil {
-		return st.Index.Name
+	added := st.AddedIndexes()
+	names := make([]string, 0, len(added))
+	for _, idx := range added {
+		if idx != nil {
+			names = append(names, idx.Name)
+		}
 	}
-	return ""
+	return strings.Join(names, ",")
+}
+
+// failedJobIndex attributes a failed or cancelled job to an index. A single index is the
+// statement's own. For a statement adding several, the index Doris reports is the one that
+// failed, so it wins, and the joined list is only the fallback when Doris names none.
+func failedJobIndex(statementIndex, reportedIndex string) string {
+	if statementIndex == "" || (strings.Contains(statementIndex, ",") && reportedIndex != "") {
+		return reportedIndex
+	}
+	return statementIndex
 }
 
 func (e *Executor) showQueryForStatement(ctx context.Context, st doris.Statement) (showPrefix, indexName, query string, err error) {
@@ -1432,13 +1450,9 @@ func (e *Executor) waitForAsyncDorisJob(ctx context.Context, fullTableName, inde
 		case "", "FINISHED":
 			return nil
 		case "CANCELLED", "CANCELED", "FAILED":
-			idx := indexName
-			if idx == "" {
-				idx = status.indexName
-			}
 			return &AsyncJobFailedError{
 				Table:   fullTableName,
-				Index:   idx,
+				Index:   failedJobIndex(indexName, status.indexName),
 				State:   upperState,
 				Message: status.msg,
 			}

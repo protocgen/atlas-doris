@@ -83,12 +83,16 @@ func DiffWithOptions(current, desired *Schema, opts DiffOptions) ([]Statement, e
 	// 4. Views (new or changed).
 	for _, dv := range desired.Views {
 		cv, existed := current.ViewByName(dv.CanonicalName())
-		if !existed || normalizeViewSQL(cv) != normalizeViewSQL(dv) {
+		if !existed || !viewsEqual(cv, dv) {
 			vCopy := dv.Clone()
 			if vCopy.Materialized {
 				if existed {
+					dropKind := StmtDropMaterializedView
+					if !cv.Materialized {
+						dropKind = StmtDropView
+					}
 					stmts = append(stmts, Statement{
-						Kind:        StmtDropMaterializedView,
+						Kind:        dropKind,
 						TargetTable: dv.CanonicalName(),
 						IfExists:    true,
 					})
@@ -98,6 +102,13 @@ func DiffWithOptions(current, desired *Schema, opts DiffOptions) ([]Statement, e
 					View: vCopy,
 				})
 			} else {
+				if existed && cv.Materialized {
+					stmts = append(stmts, Statement{
+						Kind:        StmtDropMaterializedView,
+						TargetTable: dv.CanonicalName(),
+						IfExists:    true,
+					})
+				}
 				vCopy.OrReplace = true
 				stmts = append(stmts, Statement{
 					Kind: StmtCreateOrReplaceView,
@@ -559,9 +570,26 @@ func platformObjectsEqual(a, b *PlatformObject) bool {
 	return true
 }
 
+func viewsEqual(cur, des *ViewDef) bool {
+	if cur == nil || des == nil {
+		return cur == des
+	}
+	if cur.Materialized != des.Materialized {
+		return false
+	}
+	if cur.Materialized {
+		return normalizeSQLWhitespace(FormatView(cur)) == normalizeSQLWhitespace(FormatView(des))
+	}
+	return normalizeViewSQL(cur) == normalizeViewSQL(des)
+}
+
 func normalizeViewSQL(v *ViewDef) string {
 	if v == nil {
 		return ""
 	}
-	return strings.Join(strings.Fields(strings.TrimSuffix(strings.TrimSpace(v.AsSQL), ";")), " ")
+	return normalizeSQLWhitespace(v.AsSQL)
+}
+
+func normalizeSQLWhitespace(s string) string {
+	return strings.Join(strings.Fields(strings.TrimSuffix(strings.TrimSpace(s), ";")), " ")
 }

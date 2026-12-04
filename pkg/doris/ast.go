@@ -844,6 +844,7 @@ const (
 	StmtBuildIndex              StatementKind = "BUILD_INDEX"
 	StmtAlterTableSetProperties StatementKind = "ALTER_TABLE_SET_PROPERTIES"
 	StmtCreateOrReplaceView     StatementKind = "CREATE_OR_REPLACE_VIEW"
+	StmtDropView                StatementKind = "DROP_VIEW"
 	StmtCreateMaterializedView  StatementKind = "CREATE_MATERIALIZED_VIEW"
 	StmtDropMaterializedView    StatementKind = "DROP_MATERIALIZED_VIEW"
 	StmtPlatformObject          StatementKind = "PLATFORM_OBJECT"
@@ -950,6 +951,11 @@ func (st Statement) SQL() string {
 		if st.View != nil {
 			return FormatView(st.View)
 		}
+	case StmtDropView:
+		if st.IfExists {
+			return fmt.Sprintf("DROP VIEW IF EXISTS %s;", st.TargetTable)
+		}
+		return fmt.Sprintf("DROP VIEW %s;", st.TargetTable)
 	case StmtDropMaterializedView:
 		if st.IfExists {
 			return fmt.Sprintf("DROP MATERIALIZED VIEW IF EXISTS %s;", st.TargetTable)

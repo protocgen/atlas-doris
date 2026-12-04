@@ -269,19 +269,11 @@ func ApplyStatement(s *Schema, st Statement) error {
 		s.Views = append(s.Views, st.View.Clone())
 		return nil
 
+	case StmtDropView:
+		return dropViewByTarget(s, "DROP VIEW", st.TargetTable, st.IfExists)
+
 	case StmtDropMaterializedView:
-		target := normalizeQualifiedName(st.TargetTable)
-		lookup := normalizeTableLookupKey(st.TargetTable)
-		for i, existing := range s.Views {
-			if existing.CanonicalName() == target || existing.Name == target || (lookup != "" && existing.LookupKey() == lookup) {
-				s.Views = append(s.Views[:i], s.Views[i+1:]...)
-				return nil
-			}
-		}
-		if st.IfExists {
-			return nil
-		}
-		return fmt.Errorf("DROP MATERIALIZED VIEW target %q does not exist", st.TargetTable)
+		return dropViewByTarget(s, "DROP MATERIALIZED VIEW", st.TargetTable, st.IfExists)
 
 	case StmtPlatformObject:
 		if st.Platform == nil {
@@ -588,6 +580,9 @@ func parseSingleStatement(raw string) (Statement, error) {
 		if w1 == "TABLE" {
 			return parseDropTable(trimmed)
 		}
+		if w1 == "VIEW" {
+			return parseDropView(trimmed)
+		}
 		if w1 == "MATERIALIZED" && w2 == "VIEW" {
 			return parseDropMaterializedView(trimmed)
 		}
@@ -668,8 +663,27 @@ func parseDropTable(stmt string) (Statement, error) {
 	return parseDropQualifiedTarget(stmt, StmtDropTable, "table", "DROP", "TABLE")
 }
 
+func parseDropView(stmt string) (Statement, error) {
+	return parseDropQualifiedTarget(stmt, StmtDropView, "view", "DROP", "VIEW")
+}
+
 func parseDropMaterializedView(stmt string) (Statement, error) {
 	return parseDropQualifiedTarget(stmt, StmtDropMaterializedView, "view", "DROP", "MATERIALIZED", "VIEW")
+}
+
+func dropViewByTarget(s *Schema, stmtLabel, targetTable string, ifExists bool) error {
+	target := normalizeQualifiedName(targetTable)
+	lookup := normalizeTableLookupKey(targetTable)
+	for i, existing := range s.Views {
+		if existing.CanonicalName() == target || existing.Name == target || (lookup != "" && existing.LookupKey() == lookup) {
+			s.Views = append(s.Views[:i], s.Views[i+1:]...)
+			return nil
+		}
+	}
+	if ifExists {
+		return nil
+	}
+	return fmt.Errorf("%s target %q does not exist", stmtLabel, targetTable)
 }
 
 func parseDropQualifiedTarget(stmt string, kind StatementKind, targetLabel string, phrase ...string) (Statement, error) {

@@ -569,6 +569,14 @@ func parseHCLViewBlock(labels []string, body string) (*ViewDef, error) {
 	if vw.AsSQL == "" && vw.RawSQL == "" {
 		return nil, fmt.Errorf("view %q: requires as or raw_sql attribute", shortName)
 	}
+	if vw.AsSQL == "" && vw.RawSQL != "" {
+		if stmts, err := ParseStatements(vw.RawSQL); err == nil && len(stmts) == 1 && stmts[0].View != nil && stmts[0].View.AsSQL != "" {
+			vw.AsSQL = stmts[0].View.AsSQL
+			if stmts[0].View.Materialized {
+				vw.Materialized = true
+			}
+		}
+	}
 	return vw, nil
 }
 

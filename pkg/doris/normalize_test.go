@@ -682,6 +682,8 @@ JOIN azra_lake.terminology.snomed_ct t ON e.code = t.code;`
 	// Owned ALTER MATERIALIZED VIEW and DROP MATERIALIZED VIEW [IF EXISTS]
 	for _, ownedStmt := range []string{
 		"ALTER MATERIALIZED VIEW internal.tenant_${TENANT_SLUG}.mv_patient_conditions REFRESH COMPLETE;",
+		"ALTER MATERIALIZED VIEW internal.tenant_${TENANT_SLUG}.mv_patient_conditions REFRESH AUTO;",
+		`ALTER MATERIALIZED VIEW internal.tenant_${TENANT_SLUG}.mv_patient_conditions SET ("grace_period" = "60");`,
 		"DROP MATERIALIZED VIEW internal.tenant_${TENANT_SLUG}.mv_event_summary;",
 		"DROP MATERIALIZED VIEW IF EXISTS internal.tenant_${TENANT_SLUG}.mv_patient_conditions;",
 	} {
@@ -714,6 +716,8 @@ JOIN azra_lake.terminology.snomed_ct t ON e.code = t.code;`
 		{"alter_mtmv_wrong_db", "ALTER MATERIALIZED VIEW internal.other_db.mv_patient_conditions REFRESH AUTO;"},
 		{"drop_mtmv_wrong_catalog", "DROP MATERIALIZED VIEW azra_lake.tenant_${TENANT_SLUG}.mv_patient_conditions;"},
 		{"alter_mtmv_with_terminology_ref", "ALTER MATERIALIZED VIEW internal.tenant_${TENANT_SLUG}.mv_patient_conditions AS SELECT * FROM internal.terminology.icd10_codes;"},
+		{"alter_mtmv_rename", "ALTER MATERIALIZED VIEW internal.tenant_${TENANT_SLUG}.mv_patient_conditions RENAME mv_renamed;"},
+		{"alter_mtmv_replace_with_mv", "ALTER MATERIALIZED VIEW internal.tenant_${TENANT_SLUG}.mv_patient_conditions REPLACE WITH MATERIALIZED VIEW internal.tenant_${TENANT_SLUG}.mv_event_summary;"},
 
 		// Rejected DML and CREATE TABLE targeting or reading internal.terminology.* / azra_lake.terminology.*
 		{"insert_into_internal_terminology", "INSERT INTO internal.terminology.icd10_codes SELECT code FROM internal.tenant_${TENANT_SLUG}.conditions;"},

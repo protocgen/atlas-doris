@@ -61,6 +61,7 @@ func ValidateTenantChainStatement(stmt string, seenTables, seenViews map[string]
 	var pendingViewKey string
 	allowTerminologyRefs := false
 	isAlterTable := false
+	isAlterMatView := false
 	isDeleteStmt := false
 
 	switch {
@@ -107,6 +108,10 @@ func ValidateTenantChainStatement(stmt string, seenTables, seenViews map[string]
 		if !isTenantChainObjectOwned(seenViews, cat, vw) {
 			return fmt.Errorf("statement targets unowned materialized view %q in catalog %q", vw, cat)
 		}
+		tokens := scanLeadingKeywords(stripped, 3)
+		if len(tokens) >= 3 && strings.EqualFold(tokens[0], "ALTER") && strings.EqualFold(tokens[1], "MATERIALIZED") && strings.EqualFold(tokens[2], "VIEW") {
+			isAlterMatView = true
+		}
 	case modifyChainTableRe.MatchString(stripped):
 		m := modifyChainTableRe.FindStringSubmatch(stripped)
 		cat := strings.ToLower(strings.TrimSpace(m[1]))
@@ -134,7 +139,7 @@ func ValidateTenantChainStatement(stmt string, seenTables, seenViews map[string]
 
 	toks := tokenizeTenantChainSQL(stripped)
 
-	// Reject REPLACE WITH TABLE anywhere and ALTER TABLE ... RENAME outside string literals/backticks.
+	// Reject REPLACE WITH TABLE / REPLACE WITH MATERIALIZED VIEW anywhere and ALTER TABLE / ALTER MATERIALIZED VIEW ... RENAME outside string literals/backticks.
 	for i := 0; i < len(toks); i++ {
 		tok := toks[i]
 		if !tok.isWord || tok.quoted {
@@ -144,10 +149,19 @@ func ValidateTenantChainStatement(stmt string, seenTables, seenViews map[string]
 		if isAlterTable && upper == "RENAME" {
 			return errors.New("ALTER TABLE ... RENAME is not allowed in migration chain")
 		}
+		if isAlterMatView && upper == "RENAME" {
+			return errors.New("ALTER MATERIALIZED VIEW ... RENAME is not allowed in migration chain")
+		}
 		if upper == "REPLACE" && i+2 < len(toks) &&
 			toks[i+1].isWord && !toks[i+1].quoted && strings.EqualFold(toks[i+1].val, "WITH") &&
 			toks[i+2].isWord && !toks[i+2].quoted && strings.EqualFold(toks[i+2].val, "TABLE") {
 			return errors.New("ALTER TABLE ... REPLACE WITH TABLE is not allowed in migration chain")
+		}
+		if upper == "REPLACE" && i+3 < len(toks) &&
+			toks[i+1].isWord && !toks[i+1].quoted && strings.EqualFold(toks[i+1].val, "WITH") &&
+			toks[i+2].isWord && !toks[i+2].quoted && strings.EqualFold(toks[i+2].val, "MATERIALIZED") &&
+			toks[i+3].isWord && !toks[i+3].quoted && strings.EqualFold(toks[i+3].val, "VIEW") {
+			return errors.New("ALTER MATERIALIZED VIEW ... REPLACE WITH MATERIALIZED VIEW is not allowed in migration chain")
 		}
 	}
 

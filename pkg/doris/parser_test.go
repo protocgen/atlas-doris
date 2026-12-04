@@ -278,4 +278,167 @@ func TestMaterializedViewParserErrors(t *testing.T) {
 	if err := doris.ApplyStatement(doris.NewSchema(), doris.Statement{Kind: doris.StmtCreateMaterializedView}); err == nil {
 		t.Errorf("expected ApplyStatement with nil ViewDef on StmtCreateMaterializedView to fail")
 	}
+	if _, err := doris.ParseStatements("DROP VIEW;"); err == nil {
+		t.Errorf("expected ParseStatements to reject DROP VIEW without name")
+	}
+}
+
+func TestDropViewAndMaterializedViewDiffConversions(t *testing.T) {
+	// 1. DROP VIEW [IF EXISTS] parse, SQL(), and ApplyStatement / ReplayStatements
+	dropViewSQL := "DROP VIEW internal.tenant_a.v_demo;"
+	dropViewIfExistsSQL := "DROP VIEW IF EXISTS internal.tenant_a.v_demo;"
+	createViewSQL := "CREATE OR REPLACE VIEW internal.tenant_a.v_demo AS SELECT 1;"
+
+	createStmts, err := doris.ParseStatements(createViewSQL)
+	if err != nil {
+		t.Fatalf("ParseStatements(createViewSQL): %v", err)
+	}
+	dropStmts, err := doris.ParseStatements(dropViewSQL)
+	if err != nil {
+		t.Fatalf("ParseStatements(dropViewSQL): %v", err)
+	}
+	if dropStmts[0].Kind != doris.StmtDropView || dropStmts[0].IfExists {
+		t.Fatalf("unexpected DROP VIEW statement metadata: %+v", dropStmts[0])
+	}
+	if got := dropStmts[0].SQL(); got != dropViewSQL {
+		t.Fatalf("Statement.SQL() = %q, want %q", got, dropViewSQL)
+	}
+	dropIfExistsStmts, err := doris.ParseStatements(dropViewIfExistsSQL)
+	if err != nil {
+		t.Fatalf("ParseStatements(dropViewIfExistsSQL): %v", err)
+	}
+	if !dropIfExistsStmts[0].IfExists || dropIfExistsStmts[0].SQL() != dropViewIfExistsSQL {
+		t.Fatalf("unexpected DROP VIEW IF EXISTS statement: %+v", dropIfExistsStmts[0])
+	}
+
+	s, err := doris.ReplayStatements(append(createStmts, dropStmts...))
+	if err != nil {
+		t.Fatalf("ReplayStatements(create + drop view): %v", err)
+	}
+	if len(s.Views) != 0 {
+		t.Fatalf("expected 0 views after DROP VIEW, got %d", len(s.Views))
+	}
+	if err := doris.ApplyStatement(s, dropStmts[0]); err == nil {
+		t.Fatalf("expected DROP VIEW without IF EXISTS on missing view to fail")
+	}
+	if err := doris.ApplyStatement(s, dropIfExistsStmts[0]); err != nil {
+		t.Fatalf("expected DROP VIEW IF EXISTS on missing view to succeed, got: %v", err)
+	}
+
+	// 2. VIEW -> MTMV conversion with identical AsSQL emits DROP VIEW IF EXISTS + CREATE MATERIALIZED VIEW
+	ordinaryView := &doris.ViewDef{
+		Catalog:  "internal",
+		Database: "tenant_a",
+		Name:     "v_conv",
+		AsSQL:    "SELECT id FROM internal.tenant_a.patients",
+	}
+	mtmvSameSelect := &doris.ViewDef{
+		Catalog:      "internal",
+		Database:     "tenant_a",
+		Name:         "v_conv",
+		Materialized: true,
+		IfNotExists:  true,
+		AsSQL:        "SELECT id FROM internal.tenant_a.patients",
+		RawSQL:       "CREATE MATERIALIZED VIEW IF NOT EXISTS internal.tenant_a.v_conv BUILD IMMEDIATE REFRESH AUTO ON SCHEDULE EVERY 5 MINUTE AS SELECT id FROM internal.tenant_a.patients;",
+	}
+	convToMTMV, err := doris.Diff(&doris.Schema{Views: []*doris.ViewDef{ordinaryView}}, &doris.Schema{Views: []*doris.ViewDef{mtmvSameSelect}})
+	if err != nil {
+		t.Fatalf("Diff(VIEW -> MTMV): %v", err)
+	}
+	if len(convToMTMV) != 2 || convToMTMV[0].Kind != doris.StmtDropView || !convToMTMV[0].IfExists || convToMTMV[1].Kind != doris.StmtCreateMaterializedView {
+		t.Fatalf("expected DROP VIEW IF EXISTS + CREATE MATERIALIZED VIEW, got: %+v", convToMTMV)
+	}
+	// Replay the diff SQL onto current schema and confirm it parses and converts cleanly
+	replayedToMTMV, err := doris.ReplayStatements(append(createStmts[:0], convToMTMV...))
+	if err != nil {
+		t.Fatalf("ReplayStatements(VIEW -> MTMV diff): %v", err)
+	}
+	if len(replayedToMTMV.Views) != 1 || !replayedToMTMV.Views[0].Materialized {
+		t.Fatalf("expected converted view to be materialized, got: %+v", replayedToMTMV.Views)
+	}
+
+	// 3. MTMV -> VIEW conversion with identical AsSQL emits DROP MATERIALIZED VIEW IF EXISTS + CREATE OR REPLACE VIEW
+	convToView, err := doris.Diff(&doris.Schema{Views: []*doris.ViewDef{mtmvSameSelect}}, &doris.Schema{Views: []*doris.ViewDef{ordinaryView}})
+	if err != nil {
+		t.Fatalf("Diff(MTMV -> VIEW): %v", err)
+	}
+	if len(convToView) != 2 || convToView[0].Kind != doris.StmtDropMaterializedView || !convToView[0].IfExists || convToView[1].Kind != doris.StmtCreateOrReplaceView {
+		t.Fatalf("expected DROP MATERIALIZED VIEW IF EXISTS + CREATE OR REPLACE VIEW, got: %+v", convToView)
+	}
+
+	// 4. MTMV REFRESH schedule change with identical SELECT emits DROP MATERIALIZED VIEW IF EXISTS + CREATE MATERIALIZED VIEW;
+	// identical MTMV emits 0 statements.
+	mtmvEvery10 := mtmvSameSelect.Clone()
+	mtmvEvery10.RawSQL = "CREATE MATERIALIZED VIEW IF NOT EXISTS internal.tenant_a.v_conv BUILD IMMEDIATE REFRESH AUTO ON SCHEDULE EVERY 10 MINUTE AS SELECT id FROM internal.tenant_a.patients;"
+	schedChange, err := doris.Diff(&doris.Schema{Views: []*doris.ViewDef{mtmvSameSelect}}, &doris.Schema{Views: []*doris.ViewDef{mtmvEvery10}})
+	if err != nil {
+		t.Fatalf("Diff(MTMV schedule change): %v", err)
+	}
+	if len(schedChange) != 2 || schedChange[0].Kind != doris.StmtDropMaterializedView || schedChange[1].Kind != doris.StmtCreateMaterializedView {
+		t.Fatalf("expected DROP MATERIALIZED VIEW IF EXISTS + CREATE MATERIALIZED VIEW on schedule change, got: %+v", schedChange)
+	}
+
+	mtmvWhitespaceDiff := mtmvSameSelect.Clone()
+	mtmvWhitespaceDiff.RawSQL = "  CREATE MATERIALIZED VIEW IF NOT EXISTS internal.tenant_a.v_conv\n  BUILD IMMEDIATE\n  REFRESH AUTO ON SCHEDULE EVERY 5 MINUTE\n  AS\n  SELECT id FROM internal.tenant_a.patients  "
+	noChange, err := doris.Diff(&doris.Schema{Views: []*doris.ViewDef{mtmvSameSelect}}, &doris.Schema{Views: []*doris.ViewDef{mtmvWhitespaceDiff}})
+	if err != nil {
+		t.Fatalf("Diff(identical MTMV): %v", err)
+	}
+	if len(noChange) != 0 {
+		t.Fatalf("expected 0 statements for identical MTMV, got: %+v", noChange)
+	}
+}
+
+func TestHCLRawSQLOnlyMTMVReplayIdempotency(t *testing.T) {
+	hclDoc := `
+schema "tenant_a" {}
+
+view "mv_patient_terms" {
+  schema = schema.tenant_a
+  materialized = true
+  raw_sql = "CREATE MATERIALIZED VIEW IF NOT EXISTS internal.tenant_a.mv_patient_terms BUILD IMMEDIATE REFRESH AUTO ON SCHEDULE EVERY 5 MINUTE DISTRIBUTED BY HASH(patient_id) BUCKETS 4 AS SELECT p.patient_id, t.code FROM internal.tenant_a.patients p JOIN internal.terminology.icd10_codes t ON p.code = t.code;"
+}
+`
+	desired, err := doris.ParseHCL(hclDoc)
+	if err != nil {
+		t.Fatalf("ParseHCL failed: %v", err)
+	}
+	if len(desired.Views) != 1 {
+		t.Fatalf("expected 1 view from HCL, got %d", len(desired.Views))
+	}
+	if desired.Views[0].AsSQL == "" {
+		t.Fatalf("expected AsSQL to be populated from raw_sql")
+	}
+	if !desired.Views[0].Materialized || desired.Views[0].Database != "tenant_a" || desired.Views[0].Name != "mv_patient_terms" {
+		t.Fatalf("unexpected HCL view metadata: %+v", desired.Views[0])
+	}
+
+	// First diff from empty schema emits CREATE MATERIALIZED VIEW
+	firstDiff, err := doris.Diff(doris.NewSchema(), desired)
+	if err != nil {
+		t.Fatalf("first Diff failed: %v", err)
+	}
+	if len(firstDiff) != 2 || firstDiff[1].Kind != doris.StmtCreateMaterializedView {
+		t.Fatalf("expected CREATE DATABASE + CREATE MATERIALIZED VIEW, got: %+v", firstDiff)
+	}
+
+	// Parse & apply generated SQL back into current schema
+	generatedSQL := doris.FormatStatements(firstDiff)
+	parsedStmts, err := doris.ParseStatements(generatedSQL)
+	if err != nil {
+		t.Fatalf("ParseStatements(generatedSQL) failed: %v\nSQL:\n%s", err, generatedSQL)
+	}
+	current, err := doris.ReplayStatements(parsedStmts)
+	if err != nil {
+		t.Fatalf("ReplayStatements(parsedStmts) failed: %v", err)
+	}
+
+	// Second diff must produce 0 statements (idempotent!)
+	secondDiff, err := doris.Diff(current, desired)
+	if err != nil {
+		t.Fatalf("second Diff failed: %v", err)
+	}
+	if len(secondDiff) != 0 {
+		t.Fatalf("expected 0 diff statements on replay idempotency, got: %+v", secondDiff)
+	}
 }

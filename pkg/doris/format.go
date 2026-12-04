@@ -448,7 +448,7 @@ func FormatCreateTable(t *TableDef) string {
 	return b.String()
 }
 
-// FormatView renders a CREATE [OR REPLACE] VIEW statement.
+// FormatView renders a CREATE [OR REPLACE] VIEW or CREATE MATERIALIZED VIEW statement.
 func FormatView(v *ViewDef) string {
 	if v == nil {
 		return ""
@@ -461,8 +461,15 @@ func FormatView(v *ViewDef) string {
 		return raw
 	}
 	kw := "CREATE VIEW"
-	if v.OrReplace {
+	if v.Materialized {
+		kw = "CREATE MATERIALIZED VIEW"
+		if v.IfNotExists {
+			kw = "CREATE MATERIALIZED VIEW IF NOT EXISTS"
+		}
+	} else if v.OrReplace {
 		kw = "CREATE OR REPLACE VIEW"
+	} else if v.IfNotExists {
+		kw = "CREATE VIEW IF NOT EXISTS"
 	}
 	return fmt.Sprintf("%s %s AS\n%s;", kw, v.CanonicalName(), strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(v.AsSQL), ";")))
 }

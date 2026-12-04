@@ -16,16 +16,18 @@ const (
 )
 
 var (
-	tenantChainIdentRe  = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,62}$`)
-	createChainTableRe  = regexp.MustCompile("(?i)^\\s*CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?`?(internal|azra_lake)`?\\s*\\.\\s*`?tenant_\\$\\{TENANT_SLUG\\}`?\\s*\\.\\s*`?([a-zA-Z_][a-zA-Z0-9_]*)`?\\b")
-	createChainViewRe   = regexp.MustCompile("(?i)^\\s*CREATE\\s+(?:OR\\s+REPLACE\\s+)?VIEW\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?`?(internal)`?\\s*\\.\\s*`?tenant_\\$\\{TENANT_SLUG\\}`?\\s*\\.\\s*`?([a-zA-Z_][a-zA-Z0-9_]*)`?\\b")
-	modifyChainViewRe   = regexp.MustCompile("(?i)^\\s*(?:ALTER\\s+VIEW|DROP\\s+VIEW(?:\\s+IF\\s+EXISTS)?)\\s+`?(internal)`?\\s*\\.\\s*`?tenant_\\$\\{TENANT_SLUG\\}`?\\s*\\.\\s*`?([a-zA-Z_][a-zA-Z0-9_]*)`?\\b")
-	modifyChainTableRe  = regexp.MustCompile("(?i)^\\s*(?:ALTER\\s+TABLE|DROP\\s+TABLE(?:\\s+IF\\s+EXISTS)?|TRUNCATE\\s+TABLE|INSERT\\s+(?:OVERWRITE\\s+TABLE|INTO)|REPLACE\\s+INTO|UPDATE|DELETE\\s+FROM)\\s+`?(internal|azra_lake)`?\\s*\\.\\s*`?tenant_\\$\\{TENANT_SLUG\\}`?\\s*\\.\\s*`?([a-zA-Z_][a-zA-Z0-9_]*)`?\\b")
-	indexChainTableRe   = regexp.MustCompile("(?i)^\\s*(?:BUILD\\s+INDEX|DROP\\s+INDEX(?:\\s+IF\\s+EXISTS)?|CREATE\\s+INDEX(?:\\s+IF\\s+NOT\\s+EXISTS)?)\\s+`?[a-zA-Z_][a-zA-Z0-9_]*`?\\s+ON\\s+`?(internal|azra_lake)`?\\s*\\.\\s*`?tenant_\\$\\{TENANT_SLUG\\}`?\\s*\\.\\s*`?([a-zA-Z_][a-zA-Z0-9_]*)`?\\b")
-	forbiddenChainRe    = regexp.MustCompile(`(?i)^\s*(?:GRANT|REVOKE|DROP\s+(?:DATABASE|SCHEMA|CATALOG|USER|ROLE)|CREATE\s+(?:DATABASE|SCHEMA|CATALOG|USER|ROLE)|ALTER\s+(?:DATABASE|SCHEMA|CATALOG|USER|ROLE)|SET|USE|ADMIN|KILL|SHOW)\b`)
-	forbiddenChainTVF   = map[string]bool{"s3": true, "hdfs": true, "local": true, "http_stream": true}
-	twoPartRefKeywords  = map[string]bool{"FROM": true, "JOIN": true, "STRAIGHT_JOIN": true, "INTO": true, "LIKE": true, "USING": true, "TABLE": true, "VIEW": true}
-	fromClauseStopWords = map[string]bool{
+	tenantChainIdentRe   = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,62}$`)
+	createChainTableRe   = regexp.MustCompile("(?i)^\\s*CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?`?(internal|azra_lake)`?\\s*\\.\\s*`?tenant_\\$\\{TENANT_SLUG\\}`?\\s*\\.\\s*`?([a-zA-Z_][a-zA-Z0-9_]*)`?\\b")
+	createChainViewRe    = regexp.MustCompile("(?i)^\\s*CREATE\\s+(?:OR\\s+REPLACE\\s+)?VIEW\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?`?(internal)`?\\s*\\.\\s*`?tenant_\\$\\{TENANT_SLUG\\}`?\\s*\\.\\s*`?([a-zA-Z_][a-zA-Z0-9_]*)`?\\b")
+	modifyChainViewRe    = regexp.MustCompile("(?i)^\\s*(?:ALTER\\s+VIEW|DROP\\s+VIEW(?:\\s+IF\\s+EXISTS)?)\\s+`?(internal)`?\\s*\\.\\s*`?tenant_\\$\\{TENANT_SLUG\\}`?\\s*\\.\\s*`?([a-zA-Z_][a-zA-Z0-9_]*)`?\\b")
+	createChainMatViewRe = regexp.MustCompile("(?i)^\\s*CREATE\\s+MATERIALIZED\\s+VIEW\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?`?(internal)`?\\s*\\.\\s*`?tenant_\\$\\{TENANT_SLUG\\}`?\\s*\\.\\s*`?([a-zA-Z_][a-zA-Z0-9_]*)`?\\b")
+	modifyChainMatViewRe = regexp.MustCompile("(?i)^\\s*(?:ALTER\\s+MATERIALIZED\\s+VIEW|DROP\\s+MATERIALIZED\\s+VIEW(?:\\s+IF\\s+EXISTS)?)\\s+`?(internal)`?\\s*\\.\\s*`?tenant_\\$\\{TENANT_SLUG\\}`?\\s*\\.\\s*`?([a-zA-Z_][a-zA-Z0-9_]*)`?\\b")
+	modifyChainTableRe   = regexp.MustCompile("(?i)^\\s*(?:ALTER\\s+TABLE|DROP\\s+TABLE(?:\\s+IF\\s+EXISTS)?|TRUNCATE\\s+TABLE|INSERT\\s+(?:OVERWRITE\\s+TABLE|INTO)|REPLACE\\s+INTO|UPDATE|DELETE\\s+FROM)\\s+`?(internal|azra_lake)`?\\s*\\.\\s*`?tenant_\\$\\{TENANT_SLUG\\}`?\\s*\\.\\s*`?([a-zA-Z_][a-zA-Z0-9_]*)`?\\b")
+	indexChainTableRe    = regexp.MustCompile("(?i)^\\s*(?:BUILD\\s+INDEX|DROP\\s+INDEX(?:\\s+IF\\s+EXISTS)?|CREATE\\s+INDEX(?:\\s+IF\\s+NOT\\s+EXISTS)?)\\s+`?[a-zA-Z_][a-zA-Z0-9_]*`?\\s+ON\\s+`?(internal|azra_lake)`?\\s*\\.\\s*`?tenant_\\$\\{TENANT_SLUG\\}`?\\s*\\.\\s*`?([a-zA-Z_][a-zA-Z0-9_]*)`?\\b")
+	forbiddenChainRe     = regexp.MustCompile(`(?i)^\s*(?:GRANT|REVOKE|DROP\s+(?:DATABASE|SCHEMA|CATALOG|USER|ROLE)|CREATE\s+(?:DATABASE|SCHEMA|CATALOG|USER|ROLE)|ALTER\s+(?:DATABASE|SCHEMA|CATALOG|USER|ROLE)|SET|USE|ADMIN|KILL|SHOW)\b`)
+	forbiddenChainTVF    = map[string]bool{"s3": true, "hdfs": true, "local": true, "http_stream": true}
+	twoPartRefKeywords   = map[string]bool{"FROM": true, "JOIN": true, "STRAIGHT_JOIN": true, "INTO": true, "LIKE": true, "USING": true, "TABLE": true, "VIEW": true}
+	fromClauseStopWords  = map[string]bool{
 		"WHERE": true, "GROUP": true, "HAVING": true, "ORDER": true, "LIMIT": true,
 		"OFFSET": true, "UNION": true, "INTERSECT": true, "EXCEPT": true, "ON": true,
 		"SET": true, "VALUES": true, "WINDOW": true, "QUALIFY": true, "FETCH": true,
@@ -57,6 +59,7 @@ func ValidateTenantChainStatement(stmt string, seenTables, seenViews map[string]
 	var pendingTableKey string
 	var pendingView string
 	var pendingViewKey string
+	allowTerminologyRefs := false
 	isAlterTable := false
 	isDeleteStmt := false
 
@@ -79,12 +82,30 @@ func ValidateTenantChainStatement(stmt string, seenTables, seenViews map[string]
 		}
 		pendingView = vw
 		pendingViewKey = tenantChainObjectKey(cat, vw)
+		allowTerminologyRefs = true
+	case createChainMatViewRe.MatchString(stripped):
+		m := createChainMatViewRe.FindStringSubmatch(stripped)
+		cat := strings.ToLower(strings.TrimSpace(m[1]))
+		vw := strings.ToLower(strings.TrimSpace(m[2]))
+		if !isValidTenantChainIdent(vw) {
+			return fmt.Errorf("invalid materialized view identifier %q", vw)
+		}
+		pendingView = vw
+		pendingViewKey = tenantChainObjectKey(cat, vw)
+		allowTerminologyRefs = true
 	case modifyChainViewRe.MatchString(stripped):
 		m := modifyChainViewRe.FindStringSubmatch(stripped)
 		cat := strings.ToLower(strings.TrimSpace(m[1]))
 		vw := strings.ToLower(strings.TrimSpace(m[2]))
 		if !isTenantChainObjectOwned(seenViews, cat, vw) {
 			return fmt.Errorf("statement targets unowned view %q in catalog %q", vw, cat)
+		}
+	case modifyChainMatViewRe.MatchString(stripped):
+		m := modifyChainMatViewRe.FindStringSubmatch(stripped)
+		cat := strings.ToLower(strings.TrimSpace(m[1]))
+		vw := strings.ToLower(strings.TrimSpace(m[2]))
+		if !isTenantChainObjectOwned(seenViews, cat, vw) {
+			return fmt.Errorf("statement targets unowned materialized view %q in catalog %q", vw, cat)
 		}
 	case modifyChainTableRe.MatchString(stripped):
 		m := modifyChainTableRe.FindStringSubmatch(stripped)
@@ -228,6 +249,12 @@ func ValidateTenantChainStatement(stmt string, seenTables, seenViews map[string]
 				obj := strings.ToLower(strings.TrimSpace(segs[2]))
 				if cat != "internal" && cat != "azra_lake" {
 					return fmt.Errorf("statement references disallowed catalog %q", segs[0])
+				}
+				if db == "terminology" && allowTerminologyRefs {
+					if !isValidTenantChainIdent(obj) {
+						return fmt.Errorf("statement references invalid object identifier %q", segs[2])
+					}
+					break
 				}
 				if db != "tenant_${TENANT_SLUG}" {
 					return fmt.Errorf("statement references disallowed database %q", db)

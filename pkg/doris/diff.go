@@ -85,11 +85,25 @@ func DiffWithOptions(current, desired *Schema, opts DiffOptions) ([]Statement, e
 		cv, existed := current.ViewByName(dv.CanonicalName())
 		if !existed || normalizeViewSQL(cv) != normalizeViewSQL(dv) {
 			vCopy := dv.Clone()
-			vCopy.OrReplace = true
-			stmts = append(stmts, Statement{
-				Kind: StmtCreateOrReplaceView,
-				View: vCopy,
-			})
+			if vCopy.Materialized {
+				if existed {
+					stmts = append(stmts, Statement{
+						Kind:        StmtDropMaterializedView,
+						TargetTable: dv.CanonicalName(),
+						IfExists:    true,
+					})
+				}
+				stmts = append(stmts, Statement{
+					Kind: StmtCreateMaterializedView,
+					View: vCopy,
+				})
+			} else {
+				vCopy.OrReplace = true
+				stmts = append(stmts, Statement{
+					Kind: StmtCreateOrReplaceView,
+					View: vCopy,
+				})
+			}
 		}
 	}
 

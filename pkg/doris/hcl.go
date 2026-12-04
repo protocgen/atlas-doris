@@ -253,6 +253,9 @@ func FormatViewHCL(v *ViewDef) string {
 	if v.OrReplace {
 		b.WriteString("  or_replace = true\n")
 	}
+	if v.Materialized {
+		b.WriteString("  materialized = true\n")
+	}
 	if v.AsSQL != "" {
 		fmt.Fprintf(&b, "  as = %q\n", v.AsSQL)
 	}
@@ -543,6 +546,12 @@ func parseHCLViewBlock(labels []string, body string) (*ViewDef, error) {
 				return nil, fmt.Errorf("view %q or_replace: %w", shortName, err)
 			}
 			vw.OrReplace = bVal
+		case "materialized":
+			bVal, err := strconv.ParseBool(unquoteHCLString(it.Value))
+			if err != nil {
+				return nil, fmt.Errorf("view %q materialized: %w", shortName, err)
+			}
+			vw.Materialized = bVal
 		case "as":
 			vw.AsSQL = unquoteHCLString(it.Value)
 		case "raw_sql":

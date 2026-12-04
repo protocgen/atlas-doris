@@ -253,6 +253,36 @@ func ApplyStatement(s *Schema, st Statement) error {
 		s.Views = append(s.Views, st.View.Clone())
 		return nil
 
+	case StmtCreateMaterializedView:
+		if st.View == nil {
+			return fmt.Errorf("CREATE MATERIALIZED VIEW statement has nil ViewDef")
+		}
+		for i, v := range s.Views {
+			if v.LookupKey() == st.View.LookupKey() {
+				if st.View.IfNotExists {
+					return nil
+				}
+				s.Views[i] = st.View.Clone()
+				return nil
+			}
+		}
+		s.Views = append(s.Views, st.View.Clone())
+		return nil
+
+	case StmtDropMaterializedView:
+		target := normalizeQualifiedName(st.TargetTable)
+		lookup := normalizeTableLookupKey(st.TargetTable)
+		for i, existing := range s.Views {
+			if existing.CanonicalName() == target || existing.Name == target || (lookup != "" && existing.LookupKey() == lookup) {
+				s.Views = append(s.Views[:i], s.Views[i+1:]...)
+				return nil
+			}
+		}
+		if st.IfExists {
+			return nil
+		}
+		return fmt.Errorf("DROP MATERIALIZED VIEW target %q does not exist", st.TargetTable)
+
 	case StmtPlatformObject:
 		if st.Platform == nil {
 			return fmt.Errorf("PLATFORM_OBJECT statement has nil PlatformObject")
@@ -509,6 +539,14 @@ func parseSingleStatement(raw string) (Statement, error) {
 				}
 				return Statement{Kind: StmtCreateOrReplaceView, View: v, RawSQL: trimmed}, nil
 			}
+		case "MATERIALIZED":
+			if w2 == "VIEW" {
+				v, err := parseCreateMaterializedView(trimmed)
+				if err != nil {
+					return Statement{}, err
+				}
+				return Statement{Kind: StmtCreateMaterializedView, View: v, RawSQL: trimmed}, nil
+			}
 		case "STORAGE":
 			if w2 == "VAULT" {
 				po, err := parsePlatformCreate(trimmed, "STORAGE_VAULT", "CREATE STORAGE VAULT")
@@ -549,6 +587,9 @@ func parseSingleStatement(raw string) (Statement, error) {
 	case "DROP":
 		if w1 == "TABLE" {
 			return parseDropTable(trimmed)
+		}
+		if w1 == "MATERIALIZED" && w2 == "VIEW" {
+			return parseDropMaterializedView(trimmed)
 		}
 
 	case "ALTER":
@@ -624,7 +665,15 @@ func parseCreateDatabase(stmt string) (*DatabaseDef, error) {
 }
 
 func parseDropTable(stmt string) (Statement, error) {
-	rest := consumePhraseCI(stmt, "DROP", "TABLE")
+	return parseDropQualifiedTarget(stmt, StmtDropTable, "table", "DROP", "TABLE")
+}
+
+func parseDropMaterializedView(stmt string) (Statement, error) {
+	return parseDropQualifiedTarget(stmt, StmtDropMaterializedView, "view", "DROP", "MATERIALIZED", "VIEW")
+}
+
+func parseDropQualifiedTarget(stmt string, kind StatementKind, targetLabel string, phrase ...string) (Statement, error) {
+	rest := consumePhraseCI(stmt, phrase...)
 	ifExists := false
 	if after := consumePhraseCI(rest, "IF", "EXISTS"); after != rest {
 		ifExists = true
@@ -632,11 +681,11 @@ func parseDropTable(stmt string) (Statement, error) {
 	}
 	nameRaw := strings.TrimSpace(rest)
 	if nameRaw == "" || !isValidQualifiedObjectName(nameRaw, 3) {
-		return Statement{}, fmt.Errorf("missing or invalid table name in DROP TABLE: %q", nameRaw)
+		return Statement{}, fmt.Errorf("missing or invalid %s name in %s: %q", targetLabel, strings.Join(phrase, " "), nameRaw)
 	}
 	fullName, _, _, _ := splitQualifiedName(nameRaw)
 	return Statement{
-		Kind:        StmtDropTable,
+		Kind:        kind,
 		TargetTable: fullName,
 		IfExists:    ifExists,
 		RawSQL:      stmt,
@@ -1307,7 +1356,11 @@ func parseCreateView(stmt string, orReplace bool) (*ViewDef, error) {
 	} else {
 		rest = consumePhraseCI(stmt, "CREATE", "VIEW")
 	}
-	rest = consumePhraseCI(rest, "IF", "NOT", "EXISTS")
+	ifNotExists := false
+	if after := consumePhraseCI(rest, "IF", "NOT", "EXISTS"); after != rest {
+		ifNotExists = true
+		rest = after
+	}
 	rest = strings.TrimSpace(rest)
 
 	// Read view name before AS
@@ -1327,14 +1380,155 @@ func parseCreateView(stmt string, orReplace bool) (*ViewDef, error) {
 	}
 
 	return &ViewDef{
-		FullName:  fullName,
-		Catalog:   catalog,
-		Database:  db,
-		Name:      short,
-		OrReplace: orReplace,
-		AsSQL:     asSQL,
-		RawSQL:    stmt,
+		FullName:    fullName,
+		Catalog:     catalog,
+		Database:    db,
+		Name:        short,
+		OrReplace:   orReplace,
+		IfNotExists: ifNotExists,
+		AsSQL:       asSQL,
+		RawSQL:      stmt,
 	}, nil
+}
+
+func parseCreateMaterializedView(stmt string) (*ViewDef, error) {
+	rest := consumePhraseCI(stmt, "CREATE", "MATERIALIZED", "VIEW")
+	if rest == stmt {
+		return nil, fmt.Errorf("expected CREATE MATERIALIZED VIEW prefix")
+	}
+	ifNotExists := false
+	if after := consumePhraseCI(rest, "IF", "NOT", "EXISTS"); after != rest {
+		ifNotExists = true
+		rest = after
+	}
+	rest = strings.TrimSpace(rest)
+
+	nameTok, rem := readQualifiedTableToken(rest)
+	if nameTok == "" || !isValidQualifiedObjectName(nameTok, 3) {
+		return nil, fmt.Errorf("missing or invalid view name in CREATE MATERIALIZED VIEW")
+	}
+	fullName, catalog, db, short := splitQualifiedName(nameTok)
+
+	_, asSQL, ok := splitTopLevelKeywordCI(rem, "AS")
+	if !ok {
+		return nil, fmt.Errorf("CREATE MATERIALIZED VIEW %s missing AS keyword", fullName)
+	}
+	asSQL = strings.TrimSpace(asSQL)
+	if asSQL == "" {
+		return nil, fmt.Errorf("CREATE MATERIALIZED VIEW %s has empty SELECT query", fullName)
+	}
+
+	return &ViewDef{
+		FullName:     fullName,
+		Catalog:      catalog,
+		Database:     db,
+		Name:         short,
+		Materialized: true,
+		IfNotExists:  ifNotExists,
+		AsSQL:        asSQL,
+		RawSQL:       stmt,
+	}, nil
+}
+
+// splitTopLevelKeywordCI splits s at the first occurrence of keyword kw (case-insensitive)
+// outside quotes, backticks, ${...} variable placeholders, and parentheses/brackets.
+func splitTopLevelKeywordCI(s, kw string) (before, after string, ok bool) {
+	var inSingle, inDouble, inBacktick bool
+	parenDepth := 0
+	n := len(s)
+	for i := 0; i < n; {
+		ch := s[i]
+		if inSingle {
+			if ch == '\\' && i+1 < n {
+				i += 2
+				continue
+			}
+			if ch == '\'' {
+				if i+1 < n && s[i+1] == '\'' {
+					i += 2
+					continue
+				}
+				inSingle = false
+			}
+			i++
+			continue
+		}
+		if inDouble {
+			if ch == '\\' && i+1 < n {
+				i += 2
+				continue
+			}
+			if ch == '"' {
+				if i+1 < n && s[i+1] == '"' {
+					i += 2
+					continue
+				}
+				inDouble = false
+			}
+			i++
+			continue
+		}
+		if inBacktick {
+			if ch == '`' {
+				if i+1 < n && s[i+1] == '`' {
+					i += 2
+					continue
+				}
+				inBacktick = false
+			}
+			i++
+			continue
+		}
+		switch ch {
+		case '\'':
+			inSingle = true
+			i++
+		case '"':
+			inDouble = true
+			i++
+		case '`':
+			inBacktick = true
+			i++
+		case '(', '[':
+			parenDepth++
+			i++
+		case ')', ']':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+			i++
+		case '$':
+			if i+1 < n && s[i+1] == '{' {
+				if closeIdx := strings.IndexByte(s[i+2:], '}'); closeIdx >= 0 {
+					i += 2 + closeIdx + 1
+					continue
+				}
+			}
+			i++
+		default:
+			if ch >= '0' && ch <= '9' {
+				for i < n && s[i] >= '0' && s[i] <= '9' {
+					i++
+				}
+				continue
+			}
+			if isSQLIdentStart(ch) {
+				start := i
+				i++
+				for i < n && isSQLIdentPart(s[i]) {
+					i++
+				}
+				if parenDepth == 0 && strings.EqualFold(s[start:i], kw) {
+					if start == 0 || (s[start-1] != '}' && (s[start-1] < '0' || s[start-1] > '9')) {
+						return strings.TrimSpace(s[:start]), strings.TrimSpace(s[i:]), true
+					}
+				}
+				continue
+			}
+			i++
+		}
+	}
+	return "", "", false
 }
 
 func parsePlatformCreate(stmt, kind, prefixPhrase string) (*PlatformObject, error) {

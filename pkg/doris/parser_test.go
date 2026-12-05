@@ -629,3 +629,144 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS internal.tenant_a.mv_only BUILD IMMEDIATE
 		t.Errorf("expected ALTER MATERIALIZED VIEW missing action to fail parsing")
 	}
 }
+
+func TestMTMVCoverageEdgeCases(t *testing.T) {
+	// Quote-aware whitespace normalization across double quotes, backticks, escapes, and empty SQL
+	for _, tc := range []struct {
+		name string
+		sqlA string
+		sqlB string
+	}{
+		{
+			name: "double_quoted_literal_and_escapes",
+			sqlA: `SELECT "A  B", "x\"y", "p""q" FROM internal.tenant_a.t`,
+			sqlB: `SELECT "A B", "x\"y", "p""q" FROM internal.tenant_a.t`,
+		},
+		{
+			name: "backtick_quoted_ident_and_escape",
+			sqlA: "SELECT `col  one`, `a``b` FROM internal.tenant_a.t",
+			sqlB: "SELECT `col one`, `a``b` FROM internal.tenant_a.t",
+		},
+		{
+			name: "single_quoted_escapes",
+			sqlA: `SELECT 'A  B', 'x\'y', 'p''q' FROM internal.tenant_a.t`,
+			sqlB: `SELECT 'A B', 'x\'y', 'p''q' FROM internal.tenant_a.t`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &doris.ViewDef{Catalog: "internal", Database: "tenant_a", Name: "mv_q", Materialized: true, AsSQL: tc.sqlA, RawSQL: "CREATE MATERIALIZED VIEW internal.tenant_a.mv_q AS " + tc.sqlA + ";"}
+			b := &doris.ViewDef{Catalog: "internal", Database: "tenant_a", Name: "mv_q", Materialized: true, AsSQL: tc.sqlB, RawSQL: "CREATE MATERIALIZED VIEW internal.tenant_a.mv_q AS " + tc.sqlB + ";"}
+			diff, err := doris.Diff(&doris.Schema{Views: []*doris.ViewDef{a}}, &doris.Schema{Views: []*doris.ViewDef{b}})
+			if err != nil {
+				t.Fatalf("Diff failed: %v", err)
+			}
+			if len(diff) != 2 {
+				t.Fatalf("expected 2 diff statements when quoted whitespace differs, got %d", len(diff))
+			}
+		})
+	}
+
+	// Empty AsSQL & RawSQL-only FormatView branch
+	emptyAsView := &doris.ViewDef{Catalog: "internal", Database: "tenant_a", Name: "mv_raw", Materialized: true, RawSQL: "CREATE MATERIALIZED VIEW internal.tenant_a.mv_raw AS SELECT 1"}
+	if got := doris.FormatView(emptyAsView); got != "CREATE MATERIALIZED VIEW internal.tenant_a.mv_raw AS SELECT 1;" {
+		t.Errorf("unexpected FormatView for RawSQL-only ViewDef: %q", got)
+	}
+	diffSameRaw, err := doris.Diff(
+		&doris.Schema{Views: []*doris.ViewDef{emptyAsView}},
+		&doris.Schema{Views: []*doris.ViewDef{{Catalog: "internal", Database: "tenant_a", Name: "mv_raw", Materialized: true, RawSQL: "CREATE MATERIALIZED VIEW internal.tenant_a.mv_raw AS SELECT 1;"}}},
+	)
+	if err != nil || len(diffSameRaw) != 0 {
+		t.Fatalf("expected 0 diff statements for identical RawSQL-only MTMVs, got len=%d err=%v", len(diffSameRaw), err)
+	}
+
+	// FormatView fallback when RawSQL lacks top-level AS (or has unterminated block comment) + View IF NOT EXISTS
+	for _, tc := range []struct {
+		name string
+		view *doris.ViewDef
+		want string
+	}{
+		{
+			name: "raw_without_top_level_as_ordinary_if_not_exists",
+			view: &doris.ViewDef{Catalog: "internal", Database: "tenant_a", Name: "v_fb", IfNotExists: true, AsSQL: "SELECT 1", RawSQL: "CREATE VIEW internal.tenant_a.v_fb"},
+			want: "CREATE VIEW IF NOT EXISTS internal.tenant_a.v_fb AS\nSELECT 1;",
+		},
+		{
+			name: "raw_with_unterminated_block_comment_fallback",
+			view: &doris.ViewDef{Catalog: "internal", Database: "tenant_a", Name: "mv_fb", Materialized: true, IfNotExists: true, AsSQL: "SELECT 1", RawSQL: "CREATE MATERIALIZED VIEW internal.tenant_a.mv_fb /* unclosed"},
+			want: "CREATE MATERIALIZED VIEW IF NOT EXISTS internal.tenant_a.mv_fb AS\nSELECT 1;",
+		},
+		{
+			name: "raw_with_comments_quotes_backticks_and_vars_before_as",
+			view: &doris.ViewDef{
+				Catalog:      "internal",
+				Database:     "tenant_a",
+				Name:         "mv_hdr",
+				Materialized: true,
+				AsSQL:        "SELECT 2",
+				RawSQL: "CREATE MATERIALIZED VIEW internal.tenant_a.mv_hdr\n" +
+					"-- line AS comment\n" +
+					"# hash AS comment\n" +
+					"/* block AS comment */ COMMENT 'a\\'b''c AS'\n" +
+					"PROPERTIES (\"k\\\"1\" = \"v\"\"2 AS\", \"`col``AS`\" = \"x\")\n" +
+					"DISTRIBUTED BY HASH(`col``1`) BUCKETS ${TENANT_BUCKETS} REFRESH AUTO ON SCHEDULE EVERY 5 MINUTE\n" +
+					"AS SELECT 1;",
+			},
+			want: "SELECT 2;",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := doris.FormatView(tc.view)
+			if !strings.Contains(got, tc.want) {
+				t.Errorf("FormatView mismatch:\ngot:  %q\nwant substring: %q", got, tc.want)
+			}
+		})
+	}
+
+	// StmtAlterMaterializedView.SQL() without trailing semicolon, and parseAlterMaterializedView error cases
+	alterNoSemi := doris.Statement{
+		Kind:        doris.StmtAlterMaterializedView,
+		TargetTable: "internal.tenant_a.mv_hdr",
+		RawSQL:      "ALTER MATERIALIZED VIEW internal.tenant_a.mv_hdr REFRESH AUTO",
+	}
+	if got := alterNoSemi.SQL(); got != "ALTER MATERIALIZED VIEW internal.tenant_a.mv_hdr REFRESH AUTO;" {
+		t.Errorf("StmtAlterMaterializedView.SQL() = %q", got)
+	}
+	for _, bad := range []string{
+		"ALTER MATERIALIZED VIEW bad-name REFRESH AUTO;",
+		"ALTER MATERIALIZED VIEW a.b.c.d REFRESH AUTO;",
+	} {
+		if _, err := doris.ParseStatements(bad); err == nil {
+			t.Errorf("expected ParseStatements(%q) to fail", bad)
+		}
+	}
+
+	// FormatViewHCL and parseHCLViewBlock with materialized = true and invalid boolean
+	mvHCL := doris.FormatViewHCL(&doris.ViewDef{
+		Catalog:      "azra_lake",
+		Database:     "tenant_${TENANT_SLUG}",
+		Name:         "mv_hcl",
+		Materialized: true,
+		AsSQL:        "SELECT 1",
+		RawSQL:       "CREATE MATERIALIZED VIEW azra_lake.tenant_${TENANT_SLUG}.mv_hcl AS SELECT 1;",
+	})
+	if !strings.Contains(mvHCL, "materialized = true") {
+		t.Errorf("expected FormatViewHCL to emit materialized = true:\n%s", mvHCL)
+	}
+	if _, err := doris.ParseHCL("view \"v_bad\" {\n  materialized = not_a_bool\n  as = \"SELECT 1\"\n}\n"); err == nil {
+		t.Errorf("expected ParseHCL with non-boolean materialized to fail")
+	}
+
+	// dropViewByTarget missing target without IF EXISTS for both DROP VIEW and DROP MATERIALIZED VIEW
+	for _, dropMissing := range []string{
+		"DROP VIEW internal.tenant_a.missing_v;",
+		"DROP MATERIALIZED VIEW internal.tenant_a.missing_mv;",
+	} {
+		parsed, err := doris.ParseStatements(dropMissing)
+		if err != nil {
+			t.Fatalf("ParseStatements(%q): %v", dropMissing, err)
+		}
+		if err := doris.ApplyStatement(doris.NewSchema(), parsed[0]); err == nil {
+			t.Errorf("expected ApplyStatement(%q) on empty schema to fail", dropMissing)
+		}
+	}
+}

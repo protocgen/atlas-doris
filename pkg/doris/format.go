@@ -454,11 +454,18 @@ func FormatView(v *ViewDef) string {
 		return ""
 	}
 	if v.RawSQL != "" {
-		raw := strings.TrimSpace(v.RawSQL)
-		if !strings.HasSuffix(raw, ";") {
-			raw += ";"
+		if strings.TrimSpace(v.AsSQL) != "" {
+			if header, _, ok := splitTopLevelKeywordCI(strings.TrimSpace(v.RawSQL), "AS"); ok {
+				asBody := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(v.AsSQL), ";"))
+				return fmt.Sprintf("%s AS\n%s;", header, asBody)
+			}
+		} else {
+			raw := strings.TrimSpace(v.RawSQL)
+			if !strings.HasSuffix(raw, ";") {
+				raw += ";"
+			}
+			return raw
 		}
-		return raw
 	}
 	kw := "CREATE VIEW"
 	if v.Materialized {

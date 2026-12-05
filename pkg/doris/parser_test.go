@@ -349,12 +349,18 @@ func TestDropViewAndMaterializedViewDiffConversions(t *testing.T) {
 		t.Fatalf("expected DROP VIEW IF EXISTS + CREATE MATERIALIZED VIEW, got: %+v", convToMTMV)
 	}
 	// Replay the diff SQL onto current schema and confirm it parses and converts cleanly
-	replayedToMTMV, err := doris.ReplayStatements(append(createStmts[:0], convToMTMV...))
+	convSchema := &doris.Schema{Views: []*doris.ViewDef{ordinaryView.Clone()}}
+	convParsed, err := doris.ParseStatements(doris.FormatStatements(convToMTMV))
 	if err != nil {
-		t.Fatalf("ReplayStatements(VIEW -> MTMV diff): %v", err)
+		t.Fatalf("ParseStatements(VIEW -> MTMV diff): %v", err)
 	}
-	if len(replayedToMTMV.Views) != 1 || !replayedToMTMV.Views[0].Materialized {
-		t.Fatalf("expected converted view to be materialized, got: %+v", replayedToMTMV.Views)
+	for _, st := range convParsed {
+		if err := doris.ApplyStatement(convSchema, st); err != nil {
+			t.Fatalf("ApplyStatement(VIEW -> MTMV diff): %v", err)
+		}
+	}
+	if len(convSchema.Views) != 1 || !convSchema.Views[0].Materialized {
+		t.Fatalf("expected converted view to be materialized, got: %+v", convSchema.Views)
 	}
 
 	// 3. MTMV -> VIEW conversion with identical AsSQL emits DROP MATERIALIZED VIEW IF EXISTS + CREATE OR REPLACE VIEW
@@ -440,5 +446,186 @@ view "mv_patient_terms" {
 	}
 	if len(secondDiff) != 0 {
 		t.Fatalf("expected 0 diff statements on replay idempotency, got: %+v", secondDiff)
+	}
+}
+
+func TestMTMVEqualityAndHCLAsAuthoritative(t *testing.T) {
+	// 1. MTMVs differing only by IF NOT EXISTS diff to 0 statements
+	mtmvWithINE := &doris.ViewDef{
+		Catalog:      "internal",
+		Database:     "tenant_a",
+		Name:         "mv_ine",
+		Materialized: true,
+		IfNotExists:  true,
+		AsSQL:        "SELECT id FROM internal.tenant_a.patients",
+		RawSQL:       "CREATE MATERIALIZED VIEW IF NOT EXISTS internal.tenant_a.mv_ine BUILD IMMEDIATE REFRESH AUTO ON SCHEDULE EVERY 5 MINUTE AS SELECT id FROM internal.tenant_a.patients;",
+	}
+	mtmvWithoutINE := &doris.ViewDef{
+		Catalog:      "internal",
+		Database:     "tenant_a",
+		Name:         "mv_ine",
+		Materialized: true,
+		IfNotExists:  false,
+		AsSQL:        "SELECT id FROM internal.tenant_a.patients",
+		RawSQL:       "CREATE MATERIALIZED VIEW internal.tenant_a.mv_ine BUILD IMMEDIATE REFRESH AUTO ON SCHEDULE EVERY 5 MINUTE AS SELECT id FROM internal.tenant_a.patients;",
+	}
+	ineDiff, err := doris.Diff(&doris.Schema{Views: []*doris.ViewDef{mtmvWithINE}}, &doris.Schema{Views: []*doris.ViewDef{mtmvWithoutINE}})
+	if err != nil {
+		t.Fatalf("Diff(IF NOT EXISTS): %v", err)
+	}
+	if len(ineDiff) != 0 {
+		t.Fatalf("expected 0 statements when MTMVs differ only by IF NOT EXISTS, got: %+v", ineDiff)
+	}
+
+	// 2. MTMVs differing only by string literal internal whitespace emit a migration
+	mtmvLitTwoSpaces := &doris.ViewDef{
+		Catalog:      "internal",
+		Database:     "tenant_a",
+		Name:         "mv_lit",
+		Materialized: true,
+		AsSQL:        "SELECT id FROM internal.tenant_a.patients WHERE code = 'A  B'",
+		RawSQL:       "CREATE MATERIALIZED VIEW internal.tenant_a.mv_lit BUILD IMMEDIATE REFRESH AUTO ON MANUAL AS SELECT id FROM internal.tenant_a.patients WHERE code = 'A  B';",
+	}
+	mtmvLitOneSpace := &doris.ViewDef{
+		Catalog:      "internal",
+		Database:     "tenant_a",
+		Name:         "mv_lit",
+		Materialized: true,
+		AsSQL:        "SELECT id FROM internal.tenant_a.patients WHERE code = 'A B'",
+		RawSQL:       "CREATE MATERIALIZED VIEW internal.tenant_a.mv_lit BUILD IMMEDIATE REFRESH AUTO ON MANUAL AS SELECT id FROM internal.tenant_a.patients WHERE code = 'A B';",
+	}
+	litDiff, err := doris.Diff(&doris.Schema{Views: []*doris.ViewDef{mtmvLitTwoSpaces}}, &doris.Schema{Views: []*doris.ViewDef{mtmvLitOneSpace}})
+	if err != nil {
+		t.Fatalf("Diff(literal whitespace): %v", err)
+	}
+	if len(litDiff) != 2 || litDiff[0].Kind != doris.StmtDropMaterializedView || litDiff[1].Kind != doris.StmtCreateMaterializedView {
+		t.Fatalf("expected DROP + CREATE MATERIALIZED VIEW when literal whitespace differs, got: %+v", litDiff)
+	}
+
+	// 3. HCL view with both `as` and `raw_sql` where `as` is edited produces a diff and preserves MTMV header
+	currentHCL := `
+schema "tenant_a" {}
+
+view "mv_edited" {
+  schema = schema.tenant_a
+  materialized = true
+  as = "SELECT id FROM internal.tenant_a.patients WHERE active = 1"
+  raw_sql = "CREATE MATERIALIZED VIEW IF NOT EXISTS internal.tenant_a.mv_edited BUILD IMMEDIATE REFRESH AUTO ON SCHEDULE EVERY 5 MINUTE DISTRIBUTED BY HASH(id) BUCKETS 4 AS SELECT id FROM internal.tenant_a.patients WHERE active = 1;"
+}
+`
+	desiredEditedHCL := `
+schema "tenant_a" {}
+
+view "mv_edited" {
+  schema = schema.tenant_a
+  materialized = true
+  as = "SELECT id, code FROM internal.tenant_a.patients WHERE active = 1"
+  raw_sql = "CREATE MATERIALIZED VIEW IF NOT EXISTS internal.tenant_a.mv_edited BUILD IMMEDIATE REFRESH AUTO ON SCHEDULE EVERY 5 MINUTE DISTRIBUTED BY HASH(id) BUCKETS 4 AS SELECT id FROM internal.tenant_a.patients WHERE active = 1;"
+}
+`
+	curSchema, err := doris.ParseHCL(currentHCL)
+	if err != nil {
+		t.Fatalf("ParseHCL(currentHCL): %v", err)
+	}
+	desSchema, err := doris.ParseHCL(desiredEditedHCL)
+	if err != nil {
+		t.Fatalf("ParseHCL(desiredEditedHCL): %v", err)
+	}
+	rendered := doris.FormatView(desSchema.Views[0])
+	if !strings.Contains(rendered, "BUILD IMMEDIATE REFRESH AUTO ON SCHEDULE EVERY 5 MINUTE DISTRIBUTED BY HASH(id) BUCKETS 4") {
+		t.Fatalf("expected FormatView to preserve MTMV header clauses:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "SELECT id, code FROM internal.tenant_a.patients WHERE active = 1") {
+		t.Fatalf("expected FormatView to render edited `as` query:\n%s", rendered)
+	}
+	editedDiff, err := doris.Diff(curSchema, desSchema)
+	if err != nil {
+		t.Fatalf("Diff(edited `as`): %v", err)
+	}
+	if len(editedDiff) != 2 || editedDiff[0].Kind != doris.StmtDropMaterializedView || editedDiff[1].Kind != doris.StmtCreateMaterializedView {
+		t.Fatalf("expected DROP + CREATE MATERIALIZED VIEW when HCL `as` is edited, got: %+v", editedDiff)
+	}
+}
+
+func TestDropKindCheckAndAlterMaterializedView(t *testing.T) {
+	setupSQL := `
+CREATE OR REPLACE VIEW internal.tenant_a.vw_only AS SELECT 1;
+CREATE MATERIALIZED VIEW IF NOT EXISTS internal.tenant_a.mv_only BUILD IMMEDIATE REFRESH AUTO ON MANUAL AS SELECT 1;
+`
+	stmts, err := doris.ParseStatements(setupSQL)
+	if err != nil {
+		t.Fatalf("ParseStatements(setupSQL): %v", err)
+	}
+	s, err := doris.ReplayStatements(stmts)
+	if err != nil {
+		t.Fatalf("ReplayStatements(setupSQL): %v", err)
+	}
+
+	// Kind mismatches must error even when IF EXISTS is set
+	mismatchDrops := []string{
+		"DROP MATERIALIZED VIEW internal.tenant_a.vw_only;",
+		"DROP MATERIALIZED VIEW IF EXISTS internal.tenant_a.vw_only;",
+		"DROP VIEW internal.tenant_a.mv_only;",
+		"DROP VIEW IF EXISTS internal.tenant_a.mv_only;",
+	}
+	for _, sql := range mismatchDrops {
+		parsed, err := doris.ParseStatements(sql)
+		if err != nil {
+			t.Fatalf("ParseStatements(%q): %v", sql, err)
+		}
+		if err := doris.ApplyStatement(s.Clone(), parsed[0]); err == nil {
+			t.Errorf("expected ApplyStatement(%q) to fail on view kind mismatch", sql)
+		}
+	}
+
+	// IF EXISTS on missing view/MTMV remains a no-op
+	for _, missingNoop := range []string{
+		"DROP VIEW IF EXISTS internal.tenant_a.no_such_view;",
+		"DROP MATERIALIZED VIEW IF EXISTS internal.tenant_a.no_such_mv;",
+	} {
+		parsed, err := doris.ParseStatements(missingNoop)
+		if err != nil {
+			t.Fatalf("ParseStatements(%q): %v", missingNoop, err)
+		}
+		if err := doris.ApplyStatement(s.Clone(), parsed[0]); err != nil {
+			t.Errorf("expected %q to succeed as no-op, got: %v", missingNoop, err)
+		}
+	}
+
+	// ALTER MATERIALIZED VIEW ... REFRESH AUTO and SET (...) succeed on existing MTMV
+	for _, validAlter := range []string{
+		"ALTER MATERIALIZED VIEW internal.tenant_a.mv_only REFRESH AUTO;",
+		`ALTER MATERIALIZED VIEW internal.tenant_a.mv_only SET ("grace_period" = "10");`,
+	} {
+		parsed, err := doris.ParseStatements(validAlter)
+		if err != nil {
+			t.Fatalf("ParseStatements(%q): %v", validAlter, err)
+		}
+		if len(parsed) != 1 || parsed[0].Kind != doris.StmtAlterMaterializedView {
+			t.Fatalf("expected StmtAlterMaterializedView for %q, got: %+v", validAlter, parsed)
+		}
+		if gotSQL := parsed[0].SQL(); gotSQL != validAlter {
+			t.Fatalf("Statement.SQL() = %q, want %q", gotSQL, validAlter)
+		}
+		if err := doris.ApplyStatement(s, parsed[0]); err != nil {
+			t.Errorf("expected ApplyStatement(%q) on existing MTMV to succeed, got: %v", validAlter, err)
+		}
+	}
+
+	// ALTER MATERIALIZED VIEW fails on missing target or ordinary view
+	for _, badAlter := range []string{
+		"ALTER MATERIALIZED VIEW internal.tenant_a.no_such_mv REFRESH AUTO;",
+		"ALTER MATERIALIZED VIEW internal.tenant_a.vw_only REFRESH AUTO;",
+	} {
+		parsed, err := doris.ParseStatements(badAlter)
+		if err != nil {
+			t.Fatalf("ParseStatements(%q): %v", badAlter, err)
+		}
+		if err := doris.ApplyStatement(s, parsed[0]); err == nil {
+			t.Errorf("expected ApplyStatement(%q) to fail", badAlter)
+		}
+	}
+	if _, err := doris.ParseStatements("ALTER MATERIALIZED VIEW internal.tenant_a.mv_only;"); err == nil {
+		t.Errorf("expected ALTER MATERIALIZED VIEW missing action to fail parsing")
 	}
 }

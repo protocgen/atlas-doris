@@ -578,9 +578,21 @@ func viewsEqual(cur, des *ViewDef) bool {
 		return false
 	}
 	if cur.Materialized {
-		return normalizeSQLWhitespace(FormatView(cur)) == normalizeSQLWhitespace(FormatView(des))
+		return formatMaterializedViewForEquality(cur) == formatMaterializedViewForEquality(des)
 	}
 	return normalizeViewSQL(cur) == normalizeViewSQL(des)
+}
+
+func formatMaterializedViewForEquality(v *ViewDef) string {
+	cp := v.Clone()
+	cp.IfNotExists = false
+	sqlStr := FormatView(cp)
+	if after := consumePhraseCI(sqlStr, "CREATE", "MATERIALIZED", "VIEW"); after != sqlStr {
+		if withoutINE := consumePhraseCI(after, "IF", "NOT", "EXISTS"); withoutINE != after {
+			sqlStr = "CREATE MATERIALIZED VIEW " + withoutINE
+		}
+	}
+	return normalizeSQLWhitespace(sqlStr)
 }
 
 func normalizeViewSQL(v *ViewDef) string {
@@ -590,6 +602,83 @@ func normalizeViewSQL(v *ViewDef) string {
 	return normalizeSQLWhitespace(v.AsSQL)
 }
 
+// normalizeSQLWhitespace collapses formatting whitespace runs into single spaces
+// only outside single-quoted, double-quoted, and backtick-quoted segments.
 func normalizeSQLWhitespace(s string) string {
-	return strings.Join(strings.Fields(strings.TrimSuffix(strings.TrimSpace(s), ";")), " ")
+	trimmed := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(s), ";"))
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	var inSingle, inDouble, inBacktick bool
+	n := len(trimmed)
+	for i := 0; i < n; {
+		ch := trimmed[i]
+		if inSingle {
+			b.WriteByte(ch)
+			if ch == '\\' && i+1 < n {
+				i++
+				b.WriteByte(trimmed[i])
+			} else if ch == '\'' {
+				if i+1 < n && trimmed[i+1] == '\'' {
+					i++
+					b.WriteByte(trimmed[i])
+				} else {
+					inSingle = false
+				}
+			}
+			i++
+			continue
+		}
+		if inDouble {
+			b.WriteByte(ch)
+			if ch == '\\' && i+1 < n {
+				i++
+				b.WriteByte(trimmed[i])
+			} else if ch == '"' {
+				if i+1 < n && trimmed[i+1] == '"' {
+					i++
+					b.WriteByte(trimmed[i])
+				} else {
+					inDouble = false
+				}
+			}
+			i++
+			continue
+		}
+		if inBacktick {
+			b.WriteByte(ch)
+			if ch == '`' {
+				if i+1 < n && trimmed[i+1] == '`' {
+					i++
+					b.WriteByte(trimmed[i])
+				} else {
+					inBacktick = false
+				}
+			}
+			i++
+			continue
+		}
+		if isSQLSpace(ch) {
+			for i < n && isSQLSpace(trimmed[i]) {
+				i++
+			}
+			if b.Len() > 0 && i < n {
+				b.WriteByte(' ')
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '`':
+			inBacktick = true
+		}
+		b.WriteByte(ch)
+		i++
+	}
+	return b.String()
 }

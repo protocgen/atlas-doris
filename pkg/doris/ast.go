@@ -846,6 +846,7 @@ const (
 	StmtCreateOrReplaceView     StatementKind = "CREATE_OR_REPLACE_VIEW"
 	StmtDropView                StatementKind = "DROP_VIEW"
 	StmtCreateMaterializedView  StatementKind = "CREATE_MATERIALIZED_VIEW"
+	StmtAlterMaterializedView   StatementKind = "ALTER_MATERIALIZED_VIEW"
 	StmtDropMaterializedView    StatementKind = "DROP_MATERIALIZED_VIEW"
 	StmtPlatformObject          StatementKind = "PLATFORM_OBJECT"
 )
@@ -950,6 +951,14 @@ func (st Statement) SQL() string {
 	case StmtCreateOrReplaceView, StmtCreateMaterializedView:
 		if st.View != nil {
 			return FormatView(st.View)
+		}
+	case StmtAlterMaterializedView:
+		if st.RawSQL != "" {
+			raw := strings.TrimSpace(st.RawSQL)
+			if !strings.HasSuffix(raw, ";") {
+				raw += ";"
+			}
+			return raw
 		}
 	case StmtDropView:
 		if st.IfExists {

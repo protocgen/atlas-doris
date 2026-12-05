@@ -269,11 +269,21 @@ func ApplyStatement(s *Schema, st Statement) error {
 		s.Views = append(s.Views, st.View.Clone())
 		return nil
 
+	case StmtAlterMaterializedView:
+		vw, ok := s.ViewByName(st.TargetTable)
+		if !ok {
+			return fmt.Errorf("ALTER MATERIALIZED VIEW target %q does not exist", st.TargetTable)
+		}
+		if !vw.Materialized {
+			return fmt.Errorf("ALTER MATERIALIZED VIEW target %q is an ordinary view, not a materialized view", st.TargetTable)
+		}
+		return nil
+
 	case StmtDropView:
-		return dropViewByTarget(s, "DROP VIEW", st.TargetTable, st.IfExists)
+		return dropViewByTarget(s, "DROP VIEW", st.TargetTable, st.IfExists, false)
 
 	case StmtDropMaterializedView:
-		return dropViewByTarget(s, "DROP MATERIALIZED VIEW", st.TargetTable, st.IfExists)
+		return dropViewByTarget(s, "DROP MATERIALIZED VIEW", st.TargetTable, st.IfExists, true)
 
 	case StmtPlatformObject:
 		if st.Platform == nil {
@@ -591,6 +601,9 @@ func parseSingleStatement(raw string) (Statement, error) {
 		if w1 == "TABLE" {
 			return parseAlterTable(trimmed)
 		}
+		if w1 == "MATERIALIZED" && w2 == "VIEW" {
+			return parseAlterMaterializedView(trimmed)
+		}
 		if w1 == "WORKLOAD" && w2 == "GROUP" {
 			po, err := parsePlatformAlterWorkloadGroup(trimmed)
 			if err != nil {
@@ -671,11 +684,37 @@ func parseDropMaterializedView(stmt string) (Statement, error) {
 	return parseDropQualifiedTarget(stmt, StmtDropMaterializedView, "view", "DROP", "MATERIALIZED", "VIEW")
 }
 
-func dropViewByTarget(s *Schema, stmtLabel, targetTable string, ifExists bool) error {
+func parseAlterMaterializedView(stmt string) (Statement, error) {
+	rest := consumePhraseCI(stmt, "ALTER", "MATERIALIZED", "VIEW")
+	if rest == stmt {
+		return Statement{}, fmt.Errorf("expected ALTER MATERIALIZED VIEW prefix")
+	}
+	nameTok, rem := readQualifiedTableToken(strings.TrimSpace(rest))
+	if nameTok == "" || !isValidQualifiedObjectName(nameTok, 3) {
+		return Statement{}, fmt.Errorf("missing or invalid view name in ALTER MATERIALIZED VIEW: %q", strings.TrimSpace(rest))
+	}
+	if strings.TrimSpace(rem) == "" {
+		return Statement{}, fmt.Errorf("ALTER MATERIALIZED VIEW %s missing action", nameTok)
+	}
+	fullName, _, _, _ := splitQualifiedName(nameTok)
+	return Statement{
+		Kind:        StmtAlterMaterializedView,
+		TargetTable: fullName,
+		RawSQL:      stmt,
+	}, nil
+}
+
+func dropViewByTarget(s *Schema, stmtLabel, targetTable string, ifExists, expectMaterialized bool) error {
 	target := normalizeQualifiedName(targetTable)
 	lookup := normalizeTableLookupKey(targetTable)
 	for i, existing := range s.Views {
 		if existing.CanonicalName() == target || existing.Name == target || (lookup != "" && existing.LookupKey() == lookup) {
+			if existing.Materialized != expectMaterialized {
+				if expectMaterialized {
+					return fmt.Errorf("%s target %q is an ordinary view, not a materialized view", stmtLabel, targetTable)
+				}
+				return fmt.Errorf("%s target %q is a materialized view, not an ordinary view", stmtLabel, targetTable)
+			}
 			s.Views = append(s.Views[:i], s.Views[i+1:]...)
 			return nil
 		}
@@ -1491,6 +1530,28 @@ func splitTopLevelKeywordCI(s, kw string) (before, after string, ok bool) {
 				inBacktick = false
 			}
 			i++
+			continue
+		}
+		if ch == '-' && i+1 < n && s[i+1] == '-' {
+			i += 2
+			for i < n && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if ch == '#' {
+			i++
+			for i < n && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if ch == '/' && i+1 < n && s[i+1] == '*' {
+			end := strings.Index(s[i+2:], "*/")
+			if end < 0 {
+				return "", "", false
+			}
+			i += 2 + end + 2
 			continue
 		}
 		switch ch {

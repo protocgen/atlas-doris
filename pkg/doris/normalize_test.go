@@ -563,6 +563,53 @@ func TestCodeRabbitPR7_NormalizeFixes(t *testing.T) {
 		if _, err := os.Stat(root); err != nil {
 			t.Skipf("platform schemas not present at %s: %v", root, err)
 		}
+
+		// Collect catalog-qualified tables created by each service so cross-service
+		// read-only views can reference sibling-service tables without relaxing
+		// intra-service table creation order.
+		rootEntries, err := os.ReadDir(root)
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", root, err)
+		}
+		tablesBySvc := make(map[string]map[string]bool)
+		for _, svcEnt := range rootEntries {
+			if !svcEnt.IsDir() {
+				continue
+			}
+			migDir := filepath.Join(root, svcEnt.Name(), "migrations")
+			entries, err := os.ReadDir(migDir)
+			if err != nil {
+				continue
+			}
+			var sqlFiles []string
+			for _, ent := range entries {
+				if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".sql") {
+					sqlFiles = append(sqlFiles, ent.Name())
+				}
+			}
+			sort.Strings(sqlFiles)
+			svcTables := make(map[string]bool)
+			for _, name := range sqlFiles {
+				raw, err := os.ReadFile(filepath.Join(migDir, name))
+				if err != nil {
+					t.Fatalf("ReadFile(%s): %v", name, err)
+				}
+				if strings.TrimSpace(string(raw)) == "" {
+					continue
+				}
+				stmts, err := doris.ParseStatements(string(raw))
+				if err != nil {
+					t.Fatalf("%s/%s ParseStatements failed: %v", svcEnt.Name(), name, err)
+				}
+				for _, st := range stmts {
+					if st.Kind == doris.StmtCreateTable {
+						_ = doris.ValidateTenantChainStatement(st.RawSQL, svcTables, nil, nil)
+					}
+				}
+			}
+			tablesBySvc[svcEnt.Name()] = svcTables
+		}
+
 		services := []string{"hl7-ingest-worker", "cohort-explorer-wk", "manage-providers-service"}
 		for _, svc := range services {
 			migDir := filepath.Join(root, svc, "migrations")
@@ -577,6 +624,17 @@ func TestCodeRabbitPR7_NormalizeFixes(t *testing.T) {
 				}
 			}
 			sort.Strings(sqlFiles)
+			siblingTables := make(map[string]bool)
+			for otherSvc, tbls := range tablesBySvc {
+				if otherSvc == svc {
+					continue
+				}
+				for k, v := range tbls {
+					if v {
+						siblingTables[k] = true
+					}
+				}
+			}
 			seenTables := make(map[string]bool)
 			seenViews := make(map[string]bool)
 			var ownedTables []string
@@ -593,7 +651,8 @@ func TestCodeRabbitPR7_NormalizeFixes(t *testing.T) {
 					t.Fatalf("%s/%s ParseStatements failed: %v", svc, name, err)
 				}
 				for _, st := range stmts {
-					if err := doris.ValidateTenantChainStatement(st.RawSQL, seenTables, seenViews, &ownedTables); err != nil {
+					opts := doris.TenantChainValidationOptions{AllowedReadTables: siblingTables}
+					if err := doris.ValidateTenantChainStatementWithOptions(st.RawSQL, seenTables, seenViews, &ownedTables, opts); err != nil {
 						t.Fatalf("%s/%s ValidateTenantChainStatement failed: %v\nSQL:\n%s", svc, name, err, st.RawSQL)
 					}
 					if doris.IsCreateOrAlterViewStatement(st.RawSQL) {
@@ -742,6 +801,76 @@ JOIN azra_lake.terminology.snomed_ct t ON e.code = t.code;`
 			beforeOwned := len(ownedTables)
 			if err := doris.ValidateTenantChainStatement(tc.stmt, seenTables, seenViews, &ownedTables); err == nil {
 				t.Errorf("expected ValidateTenantChainStatement to reject %s: %q", tc.name, tc.stmt)
+			}
+			if len(seenTables) != beforeTables || len(seenViews) != beforeViews || len(ownedTables) != beforeOwned {
+				t.Errorf("rejected statement %s mutated tracking state", tc.name)
+			}
+		})
+	}
+}
+
+func TestValidateTenantChainStatementWithOptions_AllowedReadTables(t *testing.T) {
+	seenTables := map[string]bool{"internal:patients": true}
+	seenViews := make(map[string]bool)
+	ownedTables := []string{"patients"}
+	opts := doris.TenantChainValidationOptions{
+		AllowedReadTables: map[string]bool{
+			"internal:source_record_apid_map": true,
+		},
+	}
+
+	// 1. CREATE [OR REPLACE] VIEW and CREATE MATERIALIZED VIEW selecting from AllowedReadTables succeed
+	// without adding sibling tables to seenTables or ownedTables.
+	viewStmt := `CREATE OR REPLACE VIEW internal.tenant_${TENANT_SLUG}.vw_patient_apid AS
+SELECT p.patient_id, m.current_apid
+FROM internal.tenant_${TENANT_SLUG}.patients p
+LEFT JOIN internal.tenant_${TENANT_SLUG}.source_record_apid_map m ON p.patient_id = m.source_record_id;`
+	if err := doris.ValidateTenantChainStatementWithOptions(viewStmt, seenTables, seenViews, &ownedTables, opts); err != nil {
+		t.Fatalf("expected CREATE OR REPLACE VIEW with AllowedReadTables to pass, got: %v", err)
+	}
+
+	mvStmt := `CREATE MATERIALIZED VIEW IF NOT EXISTS internal.tenant_${TENANT_SLUG}.mv_patient_apid
+BUILD IMMEDIATE
+REFRESH AUTO ON SCHEDULE EVERY 5 MINUTE
+DISTRIBUTED BY HASH(patient_id) BUCKETS ${TENANT_BUCKETS}
+AS
+SELECT p.patient_id, m.current_apid
+FROM internal.tenant_${TENANT_SLUG}.patients p
+JOIN internal.tenant_${TENANT_SLUG}.source_record_apid_map m ON p.patient_id = m.source_record_id;`
+	if err := doris.ValidateTenantChainStatementWithOptions(mvStmt, seenTables, seenViews, &ownedTables, opts); err != nil {
+		t.Fatalf("expected CREATE MATERIALIZED VIEW with AllowedReadTables to pass, got: %v", err)
+	}
+
+	if seenTables["internal:source_record_apid_map"] || seenTables["source_record_apid_map"] {
+		t.Fatalf("AllowedReadTables entry must not be added to seenTables: %v", seenTables)
+	}
+	if len(ownedTables) != 1 || ownedTables[0] != "patients" {
+		t.Fatalf("AllowedReadTables entry must not be added to ownedTables: %v", ownedTables)
+	}
+
+	// 2. Cross-catalog mismatch, unlisted tenant table, and write/DDL/DML targeting AllowedReadTables are rejected.
+	rejected := []struct {
+		name string
+		stmt string
+	}{
+		{"cross_catalog_mismatch", "CREATE VIEW internal.tenant_${TENANT_SLUG}.v_bad AS SELECT * FROM azra_lake.tenant_${TENANT_SLUG}.source_record_apid_map;"},
+		{"unlisted_tenant_table", "CREATE VIEW internal.tenant_${TENANT_SLUG}.v_bad2 AS SELECT * FROM internal.tenant_${TENANT_SLUG}.secret_tbl;"},
+		{"alter_allowed_table", "ALTER TABLE internal.tenant_${TENANT_SLUG}.source_record_apid_map ADD COLUMN x INT;"},
+		{"drop_allowed_table", "DROP TABLE internal.tenant_${TENANT_SLUG}.source_record_apid_map;"},
+		{"insert_into_allowed_table", "INSERT INTO internal.tenant_${TENANT_SLUG}.source_record_apid_map SELECT * FROM internal.tenant_${TENANT_SLUG}.patients;"},
+		{"insert_select_from_allowed_table", "INSERT INTO internal.tenant_${TENANT_SLUG}.patients SELECT * FROM internal.tenant_${TENANT_SLUG}.source_record_apid_map;"},
+		{"update_allowed_table", "UPDATE internal.tenant_${TENANT_SLUG}.source_record_apid_map SET current_apid = 'x' WHERE source_record_id = '1';"},
+		{"delete_from_allowed_table", "DELETE FROM internal.tenant_${TENANT_SLUG}.source_record_apid_map WHERE source_record_id = '1';"},
+		{"create_table_like_allowed_table", "CREATE TABLE internal.tenant_${TENANT_SLUG}.bad_copy LIKE internal.tenant_${TENANT_SLUG}.source_record_apid_map;"},
+	}
+
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			beforeTables := len(seenTables)
+			beforeViews := len(seenViews)
+			beforeOwned := len(ownedTables)
+			if err := doris.ValidateTenantChainStatementWithOptions(tc.stmt, seenTables, seenViews, &ownedTables, opts); err == nil {
+				t.Errorf("expected ValidateTenantChainStatementWithOptions to reject %s: %q", tc.name, tc.stmt)
 			}
 			if len(seenTables) != beforeTables || len(seenViews) != beforeViews || len(ownedTables) != beforeOwned {
 				t.Errorf("rejected statement %s mutated tracking state", tc.name)

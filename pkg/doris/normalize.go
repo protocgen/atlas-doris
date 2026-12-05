@@ -35,11 +35,28 @@ var (
 	}
 )
 
+// TenantChainValidationOptions configures optional read-only object references
+// allowed inside CREATE [OR REPLACE] VIEW and CREATE MATERIALIZED VIEW statements
+// within a tenant migration chain.
+type TenantChainValidationOptions struct {
+	// AllowedReadTables lists catalog-qualified ("internal:tbl", "azra_lake:tbl")
+	// or unqualified ("tbl") sibling-service tables within tenant_${TENANT_SLUG}
+	// that read-only CREATE [OR REPLACE] VIEW and CREATE MATERIALIZED VIEW
+	// statements may SELECT from. Write/DDL/DML statements never consult this set.
+	AllowedReadTables map[string]bool
+}
+
 // ValidateTenantChainStatement verifies that stmt is a tenant-isolated DDL/DML statement
 // targeting `<internal|azra_lake>.tenant_${TENANT_SLUG}.<owned_table_or_view>`, rejects
 // administrative/privilege statements, registers newly created tables and views in seenTables,
 // seenViews, and ownedTables, and ensures all object references stay within owned objects.
 func ValidateTenantChainStatement(stmt string, seenTables, seenViews map[string]bool, ownedTables *[]string) error {
+	return ValidateTenantChainStatementWithOptions(stmt, seenTables, seenViews, ownedTables, TenantChainValidationOptions{})
+}
+
+// ValidateTenantChainStatementWithOptions validates stmt using ValidateTenantChainStatement
+// semantics with optional TenantChainValidationOptions for read-only view references.
+func ValidateTenantChainStatementWithOptions(stmt string, seenTables, seenViews map[string]bool, ownedTables *[]string, opts TenantChainValidationOptions) error {
 	if seenTables == nil {
 		seenTables = make(map[string]bool)
 	}
@@ -59,7 +76,7 @@ func ValidateTenantChainStatement(stmt string, seenTables, seenViews map[string]
 	var pendingTableKey string
 	var pendingView string
 	var pendingViewKey string
-	allowTerminologyRefs := false
+	isCreateViewStmt := false
 	isAlterTable := false
 	isAlterMatView := false
 	isDeleteStmt := false
@@ -83,7 +100,7 @@ func ValidateTenantChainStatement(stmt string, seenTables, seenViews map[string]
 		}
 		pendingView = vw
 		pendingViewKey = tenantChainObjectKey(cat, vw)
-		allowTerminologyRefs = true
+		isCreateViewStmt = true
 	case createChainMatViewRe.MatchString(stripped):
 		m := createChainMatViewRe.FindStringSubmatch(stripped)
 		cat := strings.ToLower(strings.TrimSpace(m[1]))
@@ -93,7 +110,7 @@ func ValidateTenantChainStatement(stmt string, seenTables, seenViews map[string]
 		}
 		pendingView = vw
 		pendingViewKey = tenantChainObjectKey(cat, vw)
-		allowTerminologyRefs = true
+		isCreateViewStmt = true
 	case modifyChainViewRe.MatchString(stripped):
 		m := modifyChainViewRe.FindStringSubmatch(stripped)
 		cat := strings.ToLower(strings.TrimSpace(m[1]))
@@ -264,7 +281,7 @@ func ValidateTenantChainStatement(stmt string, seenTables, seenViews map[string]
 				if cat != "internal" && cat != "azra_lake" {
 					return fmt.Errorf("statement references disallowed catalog %q", segs[0])
 				}
-				if db == "terminology" && allowTerminologyRefs {
+				if db == "terminology" && isCreateViewStmt {
 					if !isValidTenantChainIdent(obj) {
 						return fmt.Errorf("statement references invalid object identifier %q", segs[2])
 					}
@@ -281,7 +298,8 @@ func ValidateTenantChainStatement(stmt string, seenTables, seenViews map[string]
 					isTenantChainObjectOwned(seenViews, cat, obj) ||
 					(pendingTableKey != "" && key == pendingTableKey) ||
 					(pendingViewKey != "" && key == pendingViewKey)
-				if !isOwned {
+				isAllowedViewRead := isCreateViewStmt && len(opts.AllowedReadTables) > 0 && isTenantChainObjectOwned(opts.AllowedReadTables, cat, obj)
+				if !isOwned && !isAllowedViewRead {
 					return fmt.Errorf("statement references unowned object %q in catalog %q", obj, cat)
 				}
 			case 2:

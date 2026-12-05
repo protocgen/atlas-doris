@@ -83,13 +83,38 @@ func DiffWithOptions(current, desired *Schema, opts DiffOptions) ([]Statement, e
 	// 4. Views (new or changed).
 	for _, dv := range desired.Views {
 		cv, existed := current.ViewByName(dv.CanonicalName())
-		if !existed || normalizeViewSQL(cv) != normalizeViewSQL(dv) {
+		if !existed || !viewsEqual(cv, dv) {
 			vCopy := dv.Clone()
-			vCopy.OrReplace = true
-			stmts = append(stmts, Statement{
-				Kind: StmtCreateOrReplaceView,
-				View: vCopy,
-			})
+			if vCopy.Materialized {
+				if existed {
+					dropKind := StmtDropMaterializedView
+					if !cv.Materialized {
+						dropKind = StmtDropView
+					}
+					stmts = append(stmts, Statement{
+						Kind:        dropKind,
+						TargetTable: dv.CanonicalName(),
+						IfExists:    true,
+					})
+				}
+				stmts = append(stmts, Statement{
+					Kind: StmtCreateMaterializedView,
+					View: vCopy,
+				})
+			} else {
+				if existed && cv.Materialized {
+					stmts = append(stmts, Statement{
+						Kind:        StmtDropMaterializedView,
+						TargetTable: dv.CanonicalName(),
+						IfExists:    true,
+					})
+				}
+				vCopy.OrReplace = true
+				stmts = append(stmts, Statement{
+					Kind: StmtCreateOrReplaceView,
+					View: vCopy,
+				})
+			}
 		}
 	}
 
@@ -545,9 +570,129 @@ func platformObjectsEqual(a, b *PlatformObject) bool {
 	return true
 }
 
+func viewsEqual(cur, des *ViewDef) bool {
+	if cur == nil || des == nil {
+		return cur == des
+	}
+	if cur.Materialized != des.Materialized {
+		return false
+	}
+	if cur.Materialized {
+		return formatMaterializedViewForEquality(cur) == formatMaterializedViewForEquality(des)
+	}
+	return normalizeViewSQL(cur) == normalizeViewSQL(des)
+}
+
+func formatMaterializedViewForEquality(v *ViewDef) string {
+	cp := v.Clone()
+	cp.IfNotExists = false
+	sqlStr := FormatView(cp)
+	if after := consumePhraseCI(sqlStr, "CREATE", "MATERIALIZED", "VIEW"); after != sqlStr {
+		if withoutINE := consumePhraseCI(after, "IF", "NOT", "EXISTS"); withoutINE != after {
+			after = withoutINE
+		}
+		after = strings.TrimSpace(after)
+		if nameTok, _ := readQualifiedTableToken(after); nameTok != "" {
+			normName := normalizeTableLookupKey(nameTok)
+			if normName == "" {
+				normName = v.LookupKey()
+			}
+			sqlStr = "CREATE MATERIALIZED VIEW " + normName + after[len(nameTok):]
+		} else {
+			sqlStr = "CREATE MATERIALIZED VIEW " + after
+		}
+	}
+	return normalizeSQLWhitespace(sqlStr)
+}
+
 func normalizeViewSQL(v *ViewDef) string {
 	if v == nil {
 		return ""
 	}
-	return strings.Join(strings.Fields(strings.TrimSuffix(strings.TrimSpace(v.AsSQL), ";")), " ")
+	return normalizeSQLWhitespace(v.AsSQL)
+}
+
+// normalizeSQLWhitespace collapses formatting whitespace runs into single spaces
+// only outside single-quoted, double-quoted, and backtick-quoted segments.
+func normalizeSQLWhitespace(s string) string {
+	trimmed := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(s), ";"))
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	var inSingle, inDouble, inBacktick bool
+	n := len(trimmed)
+	for i := 0; i < n; {
+		ch := trimmed[i]
+		if inSingle {
+			b.WriteByte(ch)
+			if ch == '\\' && i+1 < n {
+				i++
+				b.WriteByte(trimmed[i])
+			} else if ch == '\'' {
+				if i+1 < n && trimmed[i+1] == '\'' {
+					i++
+					b.WriteByte(trimmed[i])
+				} else {
+					inSingle = false
+				}
+			}
+			i++
+			continue
+		}
+		if inDouble {
+			b.WriteByte(ch)
+			if ch == '\\' && i+1 < n {
+				i++
+				b.WriteByte(trimmed[i])
+			} else if ch == '"' {
+				if i+1 < n && trimmed[i+1] == '"' {
+					i++
+					b.WriteByte(trimmed[i])
+				} else {
+					inDouble = false
+				}
+			}
+			i++
+			continue
+		}
+		if inBacktick {
+			b.WriteByte(ch)
+			if ch == '`' {
+				if i+1 < n && trimmed[i+1] == '`' {
+					i++
+					b.WriteByte(trimmed[i])
+				} else {
+					inBacktick = false
+				}
+			}
+			i++
+			continue
+		}
+		if isSQLSpace(ch) {
+			for i < n && isSQLSpace(trimmed[i]) {
+				i++
+			}
+			if b.Len() > 0 && i < n {
+				prev := b.String()[b.Len()-1]
+				next := trimmed[i]
+				if prev != '(' && next != ')' {
+					b.WriteByte(' ')
+				}
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '`':
+			inBacktick = true
+		}
+		b.WriteByte(ch)
+		i++
+	}
+	return b.String()
 }

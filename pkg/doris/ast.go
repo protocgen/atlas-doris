@@ -467,15 +467,17 @@ func (d *DatabaseDef) Clone() *DatabaseDef {
 	return &cp
 }
 
-// ViewDef represents a CREATE [OR REPLACE] VIEW statement.
+// ViewDef represents a CREATE [OR REPLACE] VIEW or CREATE MATERIALIZED VIEW statement.
 type ViewDef struct {
-	FullName  string
-	Catalog   string
-	Database  string
-	Name      string
-	OrReplace bool
-	AsSQL     string
-	RawSQL    string
+	FullName     string
+	Catalog      string
+	Database     string
+	Name         string
+	OrReplace    bool
+	Materialized bool
+	IfNotExists  bool
+	AsSQL        string
+	RawSQL       string
 }
 
 // CanonicalName returns the normalized view name.
@@ -842,6 +844,10 @@ const (
 	StmtBuildIndex              StatementKind = "BUILD_INDEX"
 	StmtAlterTableSetProperties StatementKind = "ALTER_TABLE_SET_PROPERTIES"
 	StmtCreateOrReplaceView     StatementKind = "CREATE_OR_REPLACE_VIEW"
+	StmtDropView                StatementKind = "DROP_VIEW"
+	StmtCreateMaterializedView  StatementKind = "CREATE_MATERIALIZED_VIEW"
+	StmtAlterMaterializedView   StatementKind = "ALTER_MATERIALIZED_VIEW"
+	StmtDropMaterializedView    StatementKind = "DROP_MATERIALIZED_VIEW"
 	StmtPlatformObject          StatementKind = "PLATFORM_OBJECT"
 )
 
@@ -942,10 +948,28 @@ func (st Statement) SQL() string {
 			}
 			return fmt.Sprintf("ALTER TABLE %s SET (%s);", st.TargetTable, strings.Join(pairs, ", "))
 		}
-	case StmtCreateOrReplaceView:
+	case StmtCreateOrReplaceView, StmtCreateMaterializedView:
 		if st.View != nil {
 			return FormatView(st.View)
 		}
+	case StmtAlterMaterializedView:
+		if st.RawSQL != "" {
+			raw := strings.TrimSpace(st.RawSQL)
+			if !strings.HasSuffix(raw, ";") {
+				raw += ";"
+			}
+			return raw
+		}
+	case StmtDropView:
+		if st.IfExists {
+			return fmt.Sprintf("DROP VIEW IF EXISTS %s;", st.TargetTable)
+		}
+		return fmt.Sprintf("DROP VIEW %s;", st.TargetTable)
+	case StmtDropMaterializedView:
+		if st.IfExists {
+			return fmt.Sprintf("DROP MATERIALIZED VIEW IF EXISTS %s;", st.TargetTable)
+		}
+		return fmt.Sprintf("DROP MATERIALIZED VIEW %s;", st.TargetTable)
 	case StmtPlatformObject:
 		if st.Platform != nil {
 			return FormatPlatformObject(st.Platform)

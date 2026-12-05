@@ -448,23 +448,45 @@ func FormatCreateTable(t *TableDef) string {
 	return b.String()
 }
 
-// FormatView renders a CREATE [OR REPLACE] VIEW statement.
+// FormatView renders a CREATE [OR REPLACE] VIEW or CREATE MATERIALIZED VIEW statement.
 func FormatView(v *ViewDef) string {
 	if v == nil {
 		return ""
 	}
+	asBody := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(v.AsSQL), ";"))
 	if v.RawSQL != "" {
-		raw := strings.TrimSpace(v.RawSQL)
-		if !strings.HasSuffix(raw, ";") {
-			raw += ";"
+		rawTrimmed := trimLeadingSQLTrivia(v.RawSQL)
+		rawIsMat := consumePhraseCI(rawTrimmed, "CREATE", "MATERIALIZED", "VIEW") != rawTrimmed
+		if rawIsMat == v.Materialized {
+			if asBody != "" {
+				if header, _, ok := splitTopLevelKeywordCI(strings.TrimSpace(v.RawSQL), "AS"); ok {
+					return fmt.Sprintf("%s\nAS\n%s;", strings.TrimRight(header, " \t\r\n"), asBody)
+				}
+			} else {
+				raw := strings.TrimSpace(v.RawSQL)
+				if !strings.HasSuffix(raw, ";") {
+					raw += ";"
+				}
+				return raw
+			}
+		} else if asBody == "" {
+			if _, extractedAs, ok := splitTopLevelKeywordCI(strings.TrimSpace(v.RawSQL), "AS"); ok {
+				asBody = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(extractedAs), ";"))
+			}
 		}
-		return raw
 	}
 	kw := "CREATE VIEW"
-	if v.OrReplace {
+	if v.Materialized {
+		kw = "CREATE MATERIALIZED VIEW"
+		if v.IfNotExists {
+			kw = "CREATE MATERIALIZED VIEW IF NOT EXISTS"
+		}
+	} else if v.OrReplace {
 		kw = "CREATE OR REPLACE VIEW"
+	} else if v.IfNotExists {
+		kw = "CREATE VIEW IF NOT EXISTS"
 	}
-	return fmt.Sprintf("%s %s AS\n%s;", kw, v.CanonicalName(), strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(v.AsSQL), ";")))
+	return fmt.Sprintf("%s %s AS\n%s;", kw, v.CanonicalName(), asBody)
 }
 
 // FormatPlatformObject renders a platform-level DDL statement.

@@ -770,3 +770,199 @@ func TestMTMVCoverageEdgeCases(t *testing.T) {
 		}
 	}
 }
+
+func TestMTMVFollowUpFixes(t *testing.T) {
+	// 1. Diff with internal.tenant_a.mv vs tenant_a.mv (same options + query) produces 0 statements
+	mvQualified := &doris.ViewDef{
+		Catalog:      "internal",
+		Database:     "tenant_a",
+		Name:         "mv_norm",
+		Materialized: true,
+		IfNotExists:  true,
+		AsSQL:        "SELECT id FROM internal.tenant_a.patients",
+		RawSQL:       "CREATE MATERIALIZED VIEW IF NOT EXISTS internal.tenant_a.mv_norm BUILD IMMEDIATE REFRESH AUTO ON SCHEDULE EVERY 5 MINUTE AS SELECT id FROM internal.tenant_a.patients;",
+	}
+	mvUnqualified := &doris.ViewDef{
+		Database:     "tenant_a",
+		Name:         "mv_norm",
+		Materialized: true,
+		AsSQL:        "SELECT id FROM internal.tenant_a.patients",
+		RawSQL:       "CREATE MATERIALIZED VIEW tenant_a.mv_norm BUILD IMMEDIATE REFRESH AUTO ON SCHEDULE EVERY 5 MINUTE AS SELECT id FROM internal.tenant_a.patients;",
+	}
+	diffNorm, err := doris.Diff(&doris.Schema{Views: []*doris.ViewDef{mvQualified}}, &doris.Schema{Views: []*doris.ViewDef{mvUnqualified}})
+	if err != nil {
+		t.Fatalf("Diff(qualified vs unqualified MTMV): %v", err)
+	}
+	if len(diffNorm) != 0 {
+		t.Fatalf("expected 0 diff statements for internal.tenant_a.mv vs tenant_a.mv, got: %+v", diffNorm)
+	}
+
+	// 2. FormatView with `-- header comment\n` right before AS + edited AsSQL emits `\nAS\n` and round-trips
+	mvHeaderComment := &doris.ViewDef{
+		Catalog:      "internal",
+		Database:     "tenant_a",
+		Name:         "mv_cmt",
+		Materialized: true,
+		AsSQL:        "SELECT id, status FROM internal.tenant_a.patients",
+		RawSQL:       "CREATE MATERIALIZED VIEW internal.tenant_a.mv_cmt\nBUILD IMMEDIATE -- header comment\nAS SELECT id FROM internal.tenant_a.patients;",
+	}
+	formattedCmt := doris.FormatView(mvHeaderComment)
+	if !strings.Contains(formattedCmt, "-- header comment\nAS\nSELECT id, status FROM internal.tenant_a.patients;") {
+		t.Fatalf("expected newline before AS after line comment:\n%s", formattedCmt)
+	}
+	reparsedCmt, err := doris.ParseStatements(formattedCmt)
+	if err != nil {
+		t.Fatalf("ParseStatements(formattedCmt) failed: %v\nSQL:\n%s", err, formattedCmt)
+	}
+	if len(reparsedCmt) != 1 || reparsedCmt[0].View == nil || !strings.Contains(reparsedCmt[0].View.AsSQL, "status") {
+		t.Fatalf("unexpected reparsed comment MTMV: %+v", reparsedCmt)
+	}
+
+	// 3. parseHCLViewBlock rejects conflicting `materialized` vs `raw_sql` header;
+	// FormatView honors Materialized when RawSQL conflicts programmatically.
+	for _, conflictHCL := range []string{
+		"schema \"tenant_a\" {}\nview \"mv_bad\" {\n  schema = schema.tenant_a\n  materialized = false\n  raw_sql = \"CREATE MATERIALIZED VIEW internal.tenant_a.mv_bad AS SELECT 1;\"\n}\n",
+		"schema \"tenant_a\" {}\nview \"vw_bad\" {\n  schema = schema.tenant_a\n  materialized = true\n  raw_sql = \"CREATE VIEW internal.tenant_a.vw_bad AS SELECT 1;\"\n}\n",
+	} {
+		if _, err := doris.ParseHCL(conflictHCL); err == nil {
+			t.Errorf("expected ParseHCL to reject conflicting materialized vs raw_sql:\n%s", conflictHCL)
+		}
+	}
+	progMatFromViewRaw := &doris.ViewDef{
+		Catalog:      "internal",
+		Database:     "tenant_a",
+		Name:         "mv_prog",
+		Materialized: true,
+		RawSQL:       "CREATE VIEW internal.tenant_a.mv_prog AS SELECT 1;",
+	}
+	if got := doris.FormatView(progMatFromViewRaw); got != "CREATE MATERIALIZED VIEW internal.tenant_a.mv_prog AS\nSELECT 1;" {
+		t.Errorf("FormatView(progMatFromViewRaw) = %q", got)
+	}
+	progViewFromMatRaw := &doris.ViewDef{
+		Catalog:      "internal",
+		Database:     "tenant_a",
+		Name:         "vw_prog",
+		Materialized: false,
+		AsSQL:        "SELECT 2",
+		RawSQL:       "CREATE MATERIALIZED VIEW internal.tenant_a.vw_prog AS SELECT 1;",
+	}
+	if got := doris.FormatView(progViewFromMatRaw); got != "CREATE VIEW internal.tenant_a.vw_prog AS\nSELECT 2;" {
+		t.Errorf("FormatView(progViewFromMatRaw) = %q", got)
+	}
+
+	// 4. ApplyStatement for ALTER MATERIALIZED VIEW SET (...) and REFRESH ... + unsupported PAUSE
+	initSQL := `CREATE MATERIALIZED VIEW IF NOT EXISTS internal.tenant_a.mv_mut
+BUILD IMMEDIATE
+REFRESH AUTO ON SCHEDULE EVERY 5 MINUTE
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES (
+    "grace_period" = "30",
+    "replication_num" = "1"
+)
+AS
+SELECT id FROM internal.tenant_a.patients;`
+	initStmts, err := doris.ParseStatements(initSQL)
+	if err != nil {
+		t.Fatalf("ParseStatements(initSQL): %v", err)
+	}
+	s, err := doris.ReplayStatements(initStmts)
+	if err != nil {
+		t.Fatalf("ReplayStatements(initSQL): %v", err)
+	}
+
+	// SET updates grace_period in-place while preserving replication_num
+	setStmt, err := doris.ParseStatements(`ALTER MATERIALIZED VIEW internal.tenant_a.mv_mut SET ("grace_period" = "10");`)
+	if err != nil {
+		t.Fatalf("ParseStatements(SET): %v", err)
+	}
+	if err := doris.ApplyStatement(s, setStmt[0]); err != nil {
+		t.Fatalf("ApplyStatement(SET): %v", err)
+	}
+	formattedAfterSet := doris.FormatSchema(s)
+	if !strings.Contains(formattedAfterSet, `"grace_period" = "10"`) || !strings.Contains(formattedAfterSet, `"replication_num" = "1"`) {
+		t.Fatalf("expected updated grace_period and preserved replication_num in FormatSchema:\n%s", formattedAfterSet)
+	}
+
+	// REFRESH updates schedule in FormatSchema and matches desired schema with 0 diff statements
+	refreshStmt, err := doris.ParseStatements(`ALTER MATERIALIZED VIEW internal.tenant_a.mv_mut REFRESH COMPLETE ON SCHEDULE EVERY 10 MINUTE;`)
+	if err != nil {
+		t.Fatalf("ParseStatements(REFRESH): %v", err)
+	}
+	if err := doris.ApplyStatement(s, refreshStmt[0]); err != nil {
+		t.Fatalf("ApplyStatement(REFRESH): %v", err)
+	}
+	formattedAfterRefresh := doris.FormatSchema(s)
+	if !strings.Contains(formattedAfterRefresh, "REFRESH COMPLETE ON SCHEDULE EVERY 10 MINUTE") || strings.Contains(formattedAfterRefresh, "EVERY 5 MINUTE") {
+		t.Fatalf("expected updated REFRESH clause in FormatSchema:\n%s", formattedAfterRefresh)
+	}
+
+	desiredSchema, err := doris.ParseSchema(`CREATE MATERIALIZED VIEW IF NOT EXISTS internal.tenant_a.mv_mut
+BUILD IMMEDIATE
+REFRESH COMPLETE ON SCHEDULE EVERY 10 MINUTE
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES (
+    "grace_period" = "10",
+    "replication_num" = "1"
+)
+AS
+SELECT id FROM internal.tenant_a.patients;`)
+	if err != nil {
+		t.Fatalf("ParseSchema(desired): %v", err)
+	}
+	diffAfterAlters, err := doris.Diff(s, desiredSchema)
+	if err != nil {
+		t.Fatalf("Diff(after ALTERs): %v", err)
+	}
+	if len(diffAfterAlters) != 0 {
+		t.Fatalf("expected 0 diff statements after SET + REFRESH replay, got: %+v", diffAfterAlters)
+	}
+
+	// SET and REFRESH also insert clauses when none existed initially (and RawSQL == "")
+	minimalSchema := &doris.Schema{
+		Views: []*doris.ViewDef{{
+			Catalog:      "internal",
+			Database:     "tenant_a",
+			Name:         "mv_min",
+			Materialized: true,
+			AsSQL:        "SELECT 1",
+		}},
+	}
+	minSet, err := doris.ParseStatements(`ALTER MATERIALIZED VIEW internal.tenant_a.mv_min SET ("grace_period" = "15", "extra" = "v");`)
+	if err != nil {
+		t.Fatalf("ParseStatements(minSet): %v", err)
+	}
+	if err := doris.ApplyStatement(minimalSchema, minSet[0]); err != nil {
+		t.Fatalf("ApplyStatement(minSet): %v", err)
+	}
+	minRefresh, err := doris.ParseStatements(`ALTER MATERIALIZED VIEW internal.tenant_a.mv_min REFRESH AUTO ON MANUAL;`)
+	if err != nil {
+		t.Fatalf("ParseStatements(minRefresh): %v", err)
+	}
+	if err := doris.ApplyStatement(minimalSchema, minRefresh[0]); err != nil {
+		t.Fatalf("ApplyStatement(minRefresh): %v", err)
+	}
+	minFormatted := doris.FormatSchema(minimalSchema)
+	if !strings.Contains(minFormatted, "REFRESH AUTO ON MANUAL") || !strings.Contains(minFormatted, `"grace_period" = "15"`) {
+		t.Fatalf("expected inserted REFRESH and PROPERTIES on minimal MTMV:\n%s", minFormatted)
+	}
+
+	// Unsupported ALTER MATERIALIZED VIEW PAUSE fails explicitly
+	pauseStmt, err := doris.ParseStatements(`ALTER MATERIALIZED VIEW internal.tenant_a.mv_mut PAUSE;`)
+	if err != nil {
+		t.Fatalf("ParseStatements(PAUSE): %v", err)
+	}
+	if err := doris.ApplyStatement(s, pauseStmt[0]); err == nil || !strings.Contains(err.Error(), "unsupported action for schema replay") {
+		t.Fatalf("expected unsupported action error for PAUSE, got: %v", err)
+	}
+
+	// Malformed ALTER MATERIALIZED VIEW SET fails parsing
+	for _, badSet := range []string{
+		`ALTER MATERIALIZED VIEW internal.tenant_a.mv_mut SET "k" = "v";`,
+		`ALTER MATERIALIZED VIEW internal.tenant_a.mv_mut SET ("k" = "v") extra;`,
+		`ALTER MATERIALIZED VIEW internal.tenant_a.mv_mut SET ("bad_entry");`,
+	} {
+		if _, err := doris.ParseStatements(badSet); err == nil {
+			t.Errorf("expected ParseStatements(%q) to fail", badSet)
+		}
+	}
+}

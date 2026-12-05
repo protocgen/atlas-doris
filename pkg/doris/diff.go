@@ -589,7 +589,17 @@ func formatMaterializedViewForEquality(v *ViewDef) string {
 	sqlStr := FormatView(cp)
 	if after := consumePhraseCI(sqlStr, "CREATE", "MATERIALIZED", "VIEW"); after != sqlStr {
 		if withoutINE := consumePhraseCI(after, "IF", "NOT", "EXISTS"); withoutINE != after {
-			sqlStr = "CREATE MATERIALIZED VIEW " + withoutINE
+			after = withoutINE
+		}
+		after = strings.TrimSpace(after)
+		if nameTok, _ := readQualifiedTableToken(after); nameTok != "" {
+			normName := normalizeTableLookupKey(nameTok)
+			if normName == "" {
+				normName = v.LookupKey()
+			}
+			sqlStr = "CREATE MATERIALIZED VIEW " + normName + after[len(nameTok):]
+		} else {
+			sqlStr = "CREATE MATERIALIZED VIEW " + after
 		}
 	}
 	return normalizeSQLWhitespace(sqlStr)
@@ -665,7 +675,11 @@ func normalizeSQLWhitespace(s string) string {
 				i++
 			}
 			if b.Len() > 0 && i < n {
-				b.WriteByte(' ')
+				prev := b.String()[b.Len()-1]
+				next := trimmed[i]
+				if prev != '(' && next != ')' {
+					b.WriteByte(' ')
+				}
 			}
 			continue
 		}

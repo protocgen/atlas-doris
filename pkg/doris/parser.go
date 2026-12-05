@@ -277,7 +277,7 @@ func ApplyStatement(s *Schema, st Statement) error {
 		if !vw.Materialized {
 			return fmt.Errorf("ALTER MATERIALIZED VIEW target %q is an ordinary view, not a materialized view", st.TargetTable)
 		}
-		return nil
+		return applyAlterMaterializedView(vw, st)
 
 	case StmtDropView:
 		return dropViewByTarget(s, "DROP VIEW", st.TargetTable, st.IfExists, false)
@@ -693,15 +693,192 @@ func parseAlterMaterializedView(stmt string) (Statement, error) {
 	if nameTok == "" || !isValidQualifiedObjectName(nameTok, 3) {
 		return Statement{}, fmt.Errorf("missing or invalid view name in ALTER MATERIALIZED VIEW: %q", strings.TrimSpace(rest))
 	}
-	if strings.TrimSpace(rem) == "" {
+	action := strings.TrimSpace(rem)
+	if action == "" {
 		return Statement{}, fmt.Errorf("ALTER MATERIALIZED VIEW %s missing action", nameTok)
 	}
 	fullName, _, _, _ := splitQualifiedName(nameTok)
+	var props []Property
+	if afterSet := consumeKeywordCI(action, "SET"); afterSet != action {
+		var err error
+		props, err = parseSetPropertiesParenList(afterSet, fmt.Sprintf("ALTER MATERIALIZED VIEW %s SET", fullName))
+		if err != nil {
+			return Statement{}, err
+		}
+	}
 	return Statement{
 		Kind:        StmtAlterMaterializedView,
 		TargetTable: fullName,
+		Properties:  props,
 		RawSQL:      stmt,
 	}, nil
+}
+
+func parseSetPropertiesParenList(afterSet, errPrefix string) ([]Property, error) {
+	trimmed := strings.TrimSpace(afterSet)
+	if !strings.HasPrefix(trimmed, "(") {
+		return nil, fmt.Errorf("%s: expected '('", errPrefix)
+	}
+	inside, afterIdx, ok := extractBalancedParens(trimmed, 0)
+	if !ok {
+		return nil, fmt.Errorf("%s: unbalanced parentheses", errPrefix)
+	}
+	if strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(trimmed[afterIdx:]), ";")) != "" {
+		return nil, fmt.Errorf("%s: unexpected trailing tokens %q", errPrefix, strings.TrimSpace(trimmed[afterIdx:]))
+	}
+	props, err := parsePropertiesBody(inside)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", errPrefix, err)
+	}
+	return props, nil
+}
+
+func applyAlterMaterializedView(vw *ViewDef, st Statement) error {
+	action := ""
+	if st.RawSQL != "" {
+		rest := consumePhraseCI(st.RawSQL, "ALTER", "MATERIALIZED", "VIEW")
+		if rest != st.RawSQL {
+			_, rem := readQualifiedTableToken(strings.TrimSpace(rest))
+			action = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rem), ";"))
+		}
+	}
+	if len(st.Properties) > 0 || (action != "" && consumeKeywordCI(action, "SET") != action) {
+		props := st.Properties
+		if len(props) == 0 {
+			afterSet := consumeKeywordCI(action, "SET")
+			var err error
+			props, err = parseSetPropertiesParenList(afterSet, fmt.Sprintf("ALTER MATERIALIZED VIEW %s SET", st.TargetTable))
+			if err != nil {
+				return err
+			}
+		}
+		return applyMaterializedViewSetProperties(vw, props)
+	}
+	if afterRef := consumeKeywordCI(action, "REFRESH"); action != "" && afterRef != action {
+		spec := strings.TrimSpace(afterRef)
+		if spec == "" {
+			return fmt.Errorf("ALTER MATERIALIZED VIEW %s REFRESH: missing refresh specification", st.TargetTable)
+		}
+		return applyMaterializedViewRefresh(vw, "REFRESH "+spec)
+	}
+	return fmt.Errorf("ALTER MATERIALIZED VIEW %s: unsupported action for schema replay", st.TargetTable)
+}
+
+func splitMaterializedViewHeaderAndBody(vw *ViewDef) (header, asBody string, err error) {
+	baseSQL := strings.TrimSpace(strings.TrimSuffix(FormatView(vw), ";"))
+	asStart, asEnd, ok := findTopLevelKeywordSpanCI(baseSQL, "AS")
+	if !ok {
+		return "", "", fmt.Errorf("materialized view %s missing AS clause", vw.CanonicalName())
+	}
+	return strings.TrimRight(baseSQL[:asStart], " \t\r\n"), strings.TrimSpace(baseSQL[asEnd:]), nil
+}
+
+func applyMaterializedViewSetProperties(vw *ViewDef, newProps []Property) error {
+	header, asBody, err := splitMaterializedViewHeaderAndBody(vw)
+	if err != nil {
+		return err
+	}
+	propStart, propEnd, hasProps := findTopLevelKeywordSpanCI(header, "PROPERTIES")
+	var newHeader string
+	if hasProps {
+		afterProp := header[propEnd:]
+		openRel := strings.IndexByte(afterProp, '(')
+		if openRel < 0 || strings.TrimSpace(afterProp[:openRel]) != "" {
+			return fmt.Errorf("materialized view %s: invalid PROPERTIES clause", vw.CanonicalName())
+		}
+		inside, afterParensRel, ok := extractBalancedParens(afterProp, openRel)
+		if !ok {
+			return fmt.Errorf("materialized view %s: unbalanced PROPERTIES parentheses", vw.CanonicalName())
+		}
+		existingProps, err := parsePropertiesBody(inside)
+		if err != nil {
+			return fmt.Errorf("materialized view %s PROPERTIES: %w", vw.CanonicalName(), err)
+		}
+		merged := mergeMTMVProperties(existingProps, newProps)
+		propBlock := formatMTMVPropertiesBlock(merged, strings.Contains(inside, "\n"))
+		newHeader = header[:propStart] + propBlock + header[propEnd+afterParensRel:]
+	} else {
+		propBlock := formatMTMVPropertiesBlock(newProps, false)
+		newHeader = header + "\n" + propBlock
+	}
+	vw.RawSQL = fmt.Sprintf("%s\nAS\n%s", strings.TrimRight(newHeader, " \t\r\n"), asBody)
+	vw.AsSQL = asBody
+	return nil
+}
+
+func mergeMTMVProperties(existing, updates []Property) []Property {
+	out := append([]Property(nil), existing...)
+	for _, np := range updates {
+		updated := false
+		for i := range out {
+			if out[i].Key == np.Key {
+				out[i].Value = np.Value
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			out = append(out, np)
+		}
+	}
+	return out
+}
+
+func formatMTMVPropertiesBlock(props []Property, multiline bool) string {
+	pairs := make([]string, len(props))
+	for i, p := range props {
+		pairs[i] = fmt.Sprintf("%q = %q", p.Key, p.Value)
+	}
+	if multiline {
+		return "PROPERTIES (\n    " + strings.Join(pairs, ",\n    ") + "\n)"
+	}
+	return "PROPERTIES (" + strings.Join(pairs, ", ") + ")"
+}
+
+func applyMaterializedViewRefresh(vw *ViewDef, newRefresh string) error {
+	header, asBody, err := splitMaterializedViewHeaderAndBody(vw)
+	if err != nil {
+		return err
+	}
+	refStart, refEnd, hasRefresh := findTopLevelKeywordSpanCI(header, "REFRESH")
+	var before, after string
+	if hasRefresh {
+		clauseEnd := findEarliestMTMVClauseAfter(header, refEnd)
+		before = strings.TrimRight(header[:refStart], " \t\r\n")
+		after = strings.TrimLeft(header[clauseEnd:], " \t\r\n")
+	} else {
+		insertAt := findEarliestMTMVClauseAfter(header, 0)
+		before = strings.TrimRight(header[:insertAt], " \t\r\n")
+		after = strings.TrimLeft(header[insertAt:], " \t\r\n")
+	}
+	var newHeader string
+	if after != "" {
+		newHeader = before + "\n" + newRefresh + "\n" + after
+	} else {
+		newHeader = before + "\n" + newRefresh
+	}
+	vw.RawSQL = fmt.Sprintf("%s\nAS\n%s", strings.TrimRight(newHeader, " \t\r\n"), asBody)
+	vw.AsSQL = asBody
+	return nil
+}
+
+func findEarliestMTMVClauseAfter(header string, from int) int {
+	best := len(header)
+	sub := header[from:]
+	for _, kw := range []string{"KEY", "COMMENT", "PROPERTIES"} {
+		if start, _, ok := findTopLevelKeywordSpanCI(sub, kw); ok && from+start < best {
+			best = from + start
+		}
+	}
+	for _, first := range []string{"PARTITION", "DISTRIBUTED"} {
+		if start, end, ok := findTopLevelKeywordSpanCI(sub, first); ok {
+			afterFirst := strings.TrimSpace(sub[end:])
+			if consumeKeywordCI(afterFirst, "BY") != afterFirst && from+start < best {
+				best = from + start
+			}
+		}
+	}
+	return best
 }
 
 func dropViewByTarget(s *Schema, stmtLabel, targetTable string, ifExists, expectMaterialized bool) error {
@@ -1484,8 +1661,16 @@ func parseCreateMaterializedView(stmt string) (*ViewDef, error) {
 }
 
 // splitTopLevelKeywordCI splits s at the first occurrence of keyword kw (case-insensitive)
-// outside quotes, backticks, ${...} variable placeholders, and parentheses/brackets.
+// outside quotes, backticks, comments, ${...} variable placeholders, and parentheses/brackets.
 func splitTopLevelKeywordCI(s, kw string) (before, after string, ok bool) {
+	start, end, ok := findTopLevelKeywordSpanCI(s, kw)
+	if !ok {
+		return "", "", false
+	}
+	return strings.TrimSpace(s[:start]), strings.TrimSpace(s[end:]), true
+}
+
+func findTopLevelKeywordSpanCI(s, kw string) (startIdx, endIdx int, ok bool) {
 	var inSingle, inDouble, inBacktick bool
 	parenDepth := 0
 	n := len(s)
@@ -1549,7 +1734,7 @@ func splitTopLevelKeywordCI(s, kw string) (before, after string, ok bool) {
 		if ch == '/' && i+1 < n && s[i+1] == '*' {
 			end := strings.Index(s[i+2:], "*/")
 			if end < 0 {
-				return "", "", false
+				return 0, 0, false
 			}
 			i += 2 + end + 2
 			continue
@@ -1595,7 +1780,7 @@ func splitTopLevelKeywordCI(s, kw string) (before, after string, ok bool) {
 				}
 				if parenDepth == 0 && strings.EqualFold(s[start:i], kw) {
 					if start == 0 || (s[start-1] != '}' && (s[start-1] < '0' || s[start-1] > '9')) {
-						return strings.TrimSpace(s[:start]), strings.TrimSpace(s[i:]), true
+						return start, i, true
 					}
 				}
 				continue
@@ -1603,7 +1788,7 @@ func splitTopLevelKeywordCI(s, kw string) (before, after string, ok bool) {
 			i++
 		}
 	}
-	return "", "", false
+	return 0, 0, false
 }
 
 func parsePlatformCreate(stmt, kind, prefixPhrase string) (*PlatformObject, error) {

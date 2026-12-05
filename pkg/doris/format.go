@@ -453,18 +453,26 @@ func FormatView(v *ViewDef) string {
 	if v == nil {
 		return ""
 	}
+	asBody := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(v.AsSQL), ";"))
 	if v.RawSQL != "" {
-		if strings.TrimSpace(v.AsSQL) != "" {
-			if header, _, ok := splitTopLevelKeywordCI(strings.TrimSpace(v.RawSQL), "AS"); ok {
-				asBody := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(v.AsSQL), ";"))
-				return fmt.Sprintf("%s AS\n%s;", header, asBody)
+		rawTrimmed := trimLeadingSQLTrivia(v.RawSQL)
+		rawIsMat := consumePhraseCI(rawTrimmed, "CREATE", "MATERIALIZED", "VIEW") != rawTrimmed
+		if rawIsMat == v.Materialized {
+			if asBody != "" {
+				if header, _, ok := splitTopLevelKeywordCI(strings.TrimSpace(v.RawSQL), "AS"); ok {
+					return fmt.Sprintf("%s\nAS\n%s;", strings.TrimRight(header, " \t\r\n"), asBody)
+				}
+			} else {
+				raw := strings.TrimSpace(v.RawSQL)
+				if !strings.HasSuffix(raw, ";") {
+					raw += ";"
+				}
+				return raw
 			}
-		} else {
-			raw := strings.TrimSpace(v.RawSQL)
-			if !strings.HasSuffix(raw, ";") {
-				raw += ";"
+		} else if asBody == "" {
+			if _, extractedAs, ok := splitTopLevelKeywordCI(strings.TrimSpace(v.RawSQL), "AS"); ok {
+				asBody = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(extractedAs), ";"))
 			}
-			return raw
 		}
 	}
 	kw := "CREATE VIEW"
@@ -478,7 +486,7 @@ func FormatView(v *ViewDef) string {
 	} else if v.IfNotExists {
 		kw = "CREATE VIEW IF NOT EXISTS"
 	}
-	return fmt.Sprintf("%s %s AS\n%s;", kw, v.CanonicalName(), strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(v.AsSQL), ";")))
+	return fmt.Sprintf("%s %s AS\n%s;", kw, v.CanonicalName(), asBody)
 }
 
 // FormatPlatformObject renders a platform-level DDL statement.

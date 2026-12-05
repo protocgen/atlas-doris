@@ -519,6 +519,7 @@ func parseHCLViewBlock(labels []string, body string) (*ViewDef, error) {
 		Database: db,
 		Name:     shortName,
 	}
+	hasMaterializedAttr := false
 	items, err := parseHCLBodyItems(body)
 	if err != nil {
 		return nil, fmt.Errorf("view %q: %w", shortName, err)
@@ -552,6 +553,7 @@ func parseHCLViewBlock(labels []string, body string) (*ViewDef, error) {
 				return nil, fmt.Errorf("view %q materialized: %w", shortName, err)
 			}
 			vw.Materialized = bVal
+			hasMaterializedAttr = true
 		case "as":
 			vw.AsSQL = unquoteHCLString(it.Value)
 		case "raw_sql":
@@ -569,11 +571,17 @@ func parseHCLViewBlock(labels []string, body string) (*ViewDef, error) {
 	if vw.AsSQL == "" && vw.RawSQL == "" {
 		return nil, fmt.Errorf("view %q: requires as or raw_sql attribute", shortName)
 	}
-	if vw.AsSQL == "" && vw.RawSQL != "" {
-		if stmts, err := ParseStatements(vw.RawSQL); err == nil && len(stmts) == 1 && stmts[0].View != nil && stmts[0].View.AsSQL != "" {
-			vw.AsSQL = stmts[0].View.AsSQL
-			if stmts[0].View.Materialized {
+	if vw.RawSQL != "" {
+		if stmts, err := ParseStatements(vw.RawSQL); err == nil && len(stmts) == 1 && stmts[0].View != nil {
+			parsed := stmts[0].View
+			if hasMaterializedAttr && vw.Materialized != parsed.Materialized {
+				return nil, fmt.Errorf("view %q: materialized=%t conflicts with raw_sql header", shortName, vw.Materialized)
+			}
+			if !hasMaterializedAttr && parsed.Materialized {
 				vw.Materialized = true
+			}
+			if vw.AsSQL == "" && parsed.AsSQL != "" {
+				vw.AsSQL = parsed.AsSQL
 			}
 		}
 	}

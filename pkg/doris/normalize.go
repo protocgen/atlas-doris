@@ -701,12 +701,9 @@ func IsCoupledModeUnknownPropertiesErr(err error) bool {
 	}
 	msg := err.Error()
 	lower := strings.ToLower(msg)
-	if strings.Contains(lower, storageVaultCloudOnlyErr) {
-		return true
-	}
 	idx := strings.Index(lower, unknownPropertiesErrPrefix)
 	if idx < 0 {
-		return false
+		return strings.Contains(lower, storageVaultCloudOnlyErr)
 	}
 	rest := lower[idx+len(unknownPropertiesErrPrefix):]
 	closeIdx := strings.IndexByte(rest, '}')
@@ -810,14 +807,18 @@ func StripCoupledModeCreateTableProperties(stmt string) string {
 							for trimStart > prevEnd && isSQLSpace(stmt[trimStart-1]) {
 								trimStart--
 							}
-							// Preserve the newline that terminates a trailing -- or # line comment
+							// Preserve the newline (LF, CRLF, or CR) that terminates a trailing -- or # line comment
 							// before the stripped PROPERTIES clause so the following token/semicolon
 							// is not swallowed into the comment.
-							if endsInsideLineComment(stmt, trimStart) && trimStart < i && stmt[trimStart] == '\n' {
-								trimStart++
+							if endsInsideLineComment(stmt, trimStart) && trimStart < i {
+								if trimStart+1 < i && stmt[trimStart] == '\r' && stmt[trimStart+1] == '\n' {
+									trimStart += 2
+								} else if stmt[trimStart] == '\n' || stmt[trimStart] == '\r' {
+									trimStart++
+								}
 							}
 							repText := ""
-							if trimStart < i && closeParen+1 < n && !isSQLSpace(stmt[closeParen+1]) && stmt[closeParen+1] != ';' && stmt[trimStart-1] != '\n' {
+							if trimStart < i && closeParen+1 < n && !isSQLSpace(stmt[closeParen+1]) && stmt[closeParen+1] != ';' && stmt[trimStart-1] != '\n' && stmt[trimStart-1] != '\r' {
 								repText = " "
 							}
 							repls = append(repls, spanReplacement{start: trimStart, end: closeParen + 1, text: repText})

@@ -108,6 +108,7 @@ func TestIsCoupledModeUnknownPropertiesErr(t *testing.T) {
 		{"file_cache_only", errors.New("Unknown properties: { FILE_CACHE_TTL_SECONDS = 3600 }"), true},
 		{"both_coupled_props", errors.New("Unknown properties: {storage_vault_name=v1, file_cache_ttl_seconds=86400}"), true},
 		{"storage_vault_cloud_only", errors.New("Error 1105 (HY000): errCode = 2, detailMessage = Storage Vault is only supported for cloud mode"), true},
+		{"storage_vault_cloud_only_inside_unknown_prop_value", errors.New("Error 1105: Unknown properties: {unsupported_option=Storage Vault is only supported for cloud mode}"), false},
 		{"missing_equals", errors.New("Unknown properties: {storage_vault_name}"), false},
 		{"mixed_prop", errors.New("Unknown properties: {storage_vault_name=v1, replication_num=1}"), false},
 	}
@@ -464,6 +465,12 @@ func TestStage1B_NormalizeSecurityAndEdgeCases(t *testing.T) {
 		got := doris.StripCoupledModeCreateTableProperties(commentBeforeProps)
 		if !strings.Contains(got, "-- trailing comment\n;") {
 			t.Errorf("expected newline after line comment before semicolon to be preserved:\n%s", got)
+		}
+
+		crlfCommentBeforeMVProps := "CREATE MATERIALIZED VIEW internal.tenant_a.mv -- header\r\nPROPERTIES (\"storage_vault_name\" = \"v1\") AS SELECT id FROM internal.tenant_a.t;"
+		gotCRLF := doris.StripCoupledModeCreateTableProperties(crlfCommentBeforeMVProps)
+		if !strings.Contains(gotCRLF, "-- header\r\n AS SELECT id FROM internal.tenant_a.t;") {
+			t.Errorf("expected CRLF terminator after line comment to stay intact before AS SELECT:\n%q", gotCRLF)
 		}
 
 		commentBeforeComma := "CREATE TABLE internal.tenant_a.t (\n    id INT\n)\nPROPERTIES (\n    \"replication_num\" = \"1\" -- keep comment\n    , \"storage_vault_name\" = \"v1\",\n    \"enable_unique_key_merge_on_write\" = \"true\"\n);"

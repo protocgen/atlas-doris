@@ -1224,6 +1224,7 @@ type mockQuerier struct {
 	queryLog         []string
 	failOnSubstr     string
 	coupledReject    bool
+	coupledErr       error
 	showErr          error
 	showState        string
 	showStateSeq     []string
@@ -1240,6 +1241,9 @@ func (m *mockQuerier) ExecContext(_ context.Context, query string, args ...any) 
 	m.execLog = append(m.execLog, query)
 
 	if m.coupledReject && (strings.Contains(query, "storage_vault_name") || strings.Contains(query, "file_cache_ttl_seconds")) {
+		if m.coupledErr != nil {
+			return nil, m.coupledErr
+		}
 		return nil, errors.New("Error 1105: Unknown properties: {storage_vault_name=v1, file_cache_ttl_seconds=3600}")
 	}
 	if m.failOnSubstr != "" && strings.Contains(query, m.failOnSubstr) {
@@ -1615,6 +1619,55 @@ func TestExecutor_NonBlocking_ShowBuildIndex1Part_SyntaxError_And_RuntimeNormali
 			if strings.Contains(sqlStmt, "tenant_duke.t2") && strings.Contains(sqlStmt, "storage_vault_name") {
 				t.Errorf("expected t2 to pre-strip coupled properties using cached coupledMode: %s", sqlStmt)
 			}
+		}
+	})
+
+	t.Run("coupled_mode_mtmv_storage_vault_cloud_only_retry", func(t *testing.T) {
+		mfs := buildTestMigrationFS(t, map[string]string{
+			"20261205000000_mtmv.sql": strings.Join([]string{
+				`CREATE MATERIALIZED VIEW IF NOT EXISTS internal.tenant_duke.mv1 BUILD IMMEDIATE REFRESH AUTO ON MANUAL DISTRIBUTED BY HASH(id) BUCKETS 4 PROPERTIES ("compression" = "zstd", "storage_vault_name" = "azra_vault", "file_cache_ttl_seconds" = "3600", "colocate_with" = "cg_1") AS SELECT id FROM internal.tenant_duke.t1;`,
+				`CREATE MATERIALIZED VIEW IF NOT EXISTS internal.tenant_duke.mv2 BUILD IMMEDIATE REFRESH COMPLETE ON MANUAL DISTRIBUTED BY HASH(id) BUCKETS 4 PROPERTIES ("storage_vault_name" = "azra_vault") AS SELECT id FROM internal.tenant_duke.t1;`,
+			}, "\n"),
+		})
+		q := &mockQuerier{
+			coupledReject: true,
+			coupledErr:    errors.New("Error 1105 (HY000): errCode = 2, detailMessage = Storage Vault is only supported for cloud mode"),
+		}
+		exec := migrate.NewExecutorWithQuerier(q, "internal.tenant_duke")
+		res, err := exec.Apply(ctx, migrate.ApplyOptions{FS: mfs})
+		if err != nil {
+			t.Fatalf("Apply with MTMV coupled retry failed: %v", err)
+		}
+		if len(res.ExecutedSQL) != 2 {
+			t.Fatalf("expected 2 executed MTMV statements, got %d", len(res.ExecutedSQL))
+		}
+		joined := strings.Join(res.ExecutedSQL, "\n")
+		if strings.Contains(joined, "storage_vault_name") || strings.Contains(joined, "file_cache_ttl_seconds") {
+			t.Fatalf("expected coupled properties stripped from MTMV statements:\n%s", joined)
+		}
+		if !strings.Contains(res.ExecutedSQL[0], `"compression" = "zstd"`) || !strings.Contains(res.ExecutedSQL[0], `"colocate_with" = "cg_1"`) {
+			t.Fatalf("expected non-coupled properties preserved on mv1:\n%s", res.ExecutedSQL[0])
+		}
+		if !strings.HasSuffix(res.ExecutedSQL[0], "AS SELECT id FROM internal.tenant_duke.t1;") || !strings.HasSuffix(res.ExecutedSQL[1], "AS SELECT id FROM internal.tenant_duke.t1;") {
+			t.Fatalf("expected AS SELECT bodies preserved:\n%s", joined)
+		}
+		if strings.Contains(strings.ToUpper(res.ExecutedSQL[1]), "PROPERTIES") {
+			t.Fatalf("expected entire PROPERTIES block removed from mv2:\n%s", res.ExecutedSQL[1])
+		}
+		mv1Attempts := 0
+		for _, sqlStmt := range q.execLog {
+			if strings.Contains(sqlStmt, "tenant_duke.mv1") {
+				mv1Attempts++
+			}
+			if strings.Contains(sqlStmt, "tenant_duke.mv2") && strings.Contains(sqlStmt, "storage_vault_name") {
+				t.Errorf("expected mv2 to pre-strip coupled properties using cached coupledMode: %s", sqlStmt)
+			}
+		}
+		if mv1Attempts != 2 {
+			t.Errorf("expected mv1 to execute twice (initial cloud-mode rejection + coupled retry), got %d", mv1Attempts)
+		}
+		if len(q.revisions) == 0 || q.revisions[len(q.revisions)-1].OperatorVersion != migrate.OperatorVersion {
+			t.Errorf("expected recorded OperatorVersion %q, got %+v", migrate.OperatorVersion, q.revisions)
 		}
 	})
 

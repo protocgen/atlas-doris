@@ -13,6 +13,7 @@ const (
 	coupledStorageResourceProp = "storage_vault_name"
 	coupledFileCacheTTLProp    = "file_cache_ttl_seconds"
 	unknownPropertiesErrPrefix = "unknown properties: {"
+	storageVaultCloudOnlyErr   = "storage vault is only supported for cloud mode"
 )
 
 var (
@@ -691,8 +692,9 @@ func isCoupledModeDisallowedProp(key string) bool {
 }
 
 // IsCoupledModeUnknownPropertiesErr reports whether err is a Doris Error 1105
-// "Unknown properties: {...}" rejection containing only cloud-decoupled properties
-// ("storage_vault_name" and/or "file_cache_ttl_seconds").
+// coupled-mode rejection for cloud-decoupled properties: either
+// "Unknown properties: {...}" containing only ("storage_vault_name" and/or
+// "file_cache_ttl_seconds") or "Storage Vault is only supported for cloud mode".
 func IsCoupledModeUnknownPropertiesErr(err error) bool {
 	if err == nil {
 		return false
@@ -701,7 +703,7 @@ func IsCoupledModeUnknownPropertiesErr(err error) bool {
 	lower := strings.ToLower(msg)
 	idx := strings.Index(lower, unknownPropertiesErrPrefix)
 	if idx < 0 {
-		return false
+		return strings.Contains(lower, storageVaultCloudOnlyErr)
 	}
 	rest := lower[idx+len(unknownPropertiesErrPrefix):]
 	closeIdx := strings.IndexByte(rest, '}')
@@ -737,10 +739,11 @@ type spanReplacement struct {
 }
 
 // StripCoupledModeCreateTableProperties strips cloud-only decoupled storage-tier Doris table properties
-// from top-level PROPERTIES (...) clauses of CREATE TABLE statements so coupled-mode Doris deployments
-// accept shared migration chains without altering source checksums.
+// from top-level PROPERTIES (...) clauses of CREATE TABLE and CREATE MATERIALIZED VIEW (before AS)
+// statements so coupled-mode Doris deployments accept shared migration chains without altering source checksums.
 func StripCoupledModeCreateTableProperties(stmt string) string {
-	if !isCreateTableStatement(stmt) {
+	supported, stopAtAS := classifyCoupledModePropertyStmt(stmt)
+	if !supported {
 		return stmt
 	}
 	n := len(stmt)
@@ -779,6 +782,9 @@ func StripCoupledModeCreateTableProperties(stmt string) string {
 		}
 		if depth == 0 && isSQLIdentStart(ch) && (i == 0 || !isSQLIdentPart(stmt[i-1])) {
 			word, wordEnd, _ := readSQLWord(stmt, i)
+			if stopAtAS && strings.EqualFold(word, "AS") {
+				break
+			}
 			if strings.EqualFold(word, "PROPERTIES") {
 				openParen, ok := skipSQLTrivia(stmt, wordEnd)
 				if !ok {
@@ -801,14 +807,18 @@ func StripCoupledModeCreateTableProperties(stmt string) string {
 							for trimStart > prevEnd && isSQLSpace(stmt[trimStart-1]) {
 								trimStart--
 							}
-							// Preserve the newline that terminates a trailing -- or # line comment
+							// Preserve the newline (LF, CRLF, or CR) that terminates a trailing -- or # line comment
 							// before the stripped PROPERTIES clause so the following token/semicolon
 							// is not swallowed into the comment.
-							if endsInsideLineComment(stmt, trimStart) && trimStart < i && stmt[trimStart] == '\n' {
-								trimStart++
+							if endsInsideLineComment(stmt, trimStart) && trimStart < i {
+								if trimStart+1 < i && stmt[trimStart] == '\r' && stmt[trimStart+1] == '\n' {
+									trimStart += 2
+								} else if stmt[trimStart] == '\n' || stmt[trimStart] == '\r' {
+									trimStart++
+								}
 							}
 							repText := ""
-							if trimStart < i && closeParen+1 < n && !isSQLSpace(stmt[closeParen+1]) && stmt[closeParen+1] != ';' && stmt[trimStart-1] != '\n' {
+							if trimStart < i && closeParen+1 < n && !isSQLSpace(stmt[closeParen+1]) && stmt[closeParen+1] != ';' && stmt[trimStart-1] != '\n' && stmt[trimStart-1] != '\r' {
 								repText = " "
 							}
 							repls = append(repls, spanReplacement{start: trimStart, end: closeParen + 1, text: repText})
@@ -1805,21 +1815,38 @@ func normalizeNereidsViewOrderKeysDepth(stmt string, depth int, byteBudget int) 
 	return out
 }
 
-func isCreateTableStatement(stmt string) bool {
+func classifyCoupledModePropertyStmt(stmt string) (supported bool, stopAtAS bool) {
 	p, ok := skipSQLTrivia(stmt, 0)
 	if !ok {
-		return false
+		return false, false
 	}
 	w1, next, ok := readSQLWord(stmt, p)
 	if !ok || !strings.EqualFold(w1, "CREATE") {
-		return false
+		return false, false
 	}
 	p, ok = skipSQLTrivia(stmt, next)
 	if !ok {
-		return false
+		return false, false
 	}
-	w2, _, ok := readSQLWord(stmt, p)
-	return ok && strings.EqualFold(w2, "TABLE")
+	w2, next, ok := readSQLWord(stmt, p)
+	if !ok {
+		return false, false
+	}
+	if strings.EqualFold(w2, "TABLE") {
+		return true, false
+	}
+	if !strings.EqualFold(w2, "MATERIALIZED") {
+		return false, false
+	}
+	p, ok = skipSQLTrivia(stmt, next)
+	if !ok {
+		return false, false
+	}
+	w3, _, ok := readSQLWord(stmt, p)
+	if !ok || !strings.EqualFold(w3, "VIEW") {
+		return false, false
+	}
+	return true, true
 }
 
 func isSQLSpace(ch byte) bool {

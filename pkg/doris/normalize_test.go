@@ -107,6 +107,8 @@ func TestIsCoupledModeUnknownPropertiesErr(t *testing.T) {
 		{"storage_vault_only", errors.New("Error 1105: errCode = 2, detailMessage = Unknown properties: {storage_vault_name=azra_vault}"), true},
 		{"file_cache_only", errors.New("Unknown properties: { FILE_CACHE_TTL_SECONDS = 3600 }"), true},
 		{"both_coupled_props", errors.New("Unknown properties: {storage_vault_name=v1, file_cache_ttl_seconds=86400}"), true},
+		{"storage_vault_cloud_only", errors.New("Error 1105 (HY000): errCode = 2, detailMessage = Storage Vault is only supported for cloud mode"), true},
+		{"storage_vault_cloud_only_inside_unknown_prop_value", errors.New("Error 1105: Unknown properties: {unsupported_option=Storage Vault is only supported for cloud mode}"), false},
 		{"missing_equals", errors.New("Unknown properties: {storage_vault_name}"), false},
 		{"mixed_prop", errors.New("Unknown properties: {storage_vault_name=v1, replication_num=1}"), false},
 	}
@@ -186,6 +188,88 @@ PROPERTIES (
 		got := doris.StripCoupledModeCreateTableProperties(in)
 		if strings.Contains(got, "storage_vault_name") || !strings.Contains(got, "'k' = 'x,y'") {
 			t.Fatalf("unexpected strip with quotes/comments: %s", got)
+		}
+	})
+
+	t.Run("mtmv_partial_strip_preserves_other_props_and_select_body", func(t *testing.T) {
+		in := `CREATE MATERIALIZED VIEW IF NOT EXISTS internal.tenant_duke.mv_patient_summary
+BUILD IMMEDIATE REFRESH AUTO ON SCHEDULE EVERY 5 MINUTE
+DISTRIBUTED BY HASH(patient_id) BUCKETS 8
+PROPERTIES (
+    "compression" = "zstd",
+    "storage_vault_name" = "azra_vault",
+    "file_cache_ttl_seconds" = "3600",
+    "colocate_with" = "cg_patients"
+)
+AS
+SELECT patient_id, COUNT(*) AS cnt
+FROM internal.tenant_duke.patients
+GROUP BY patient_id;`
+		got := doris.StripCoupledModeCreateTableProperties(in)
+		if strings.Contains(got, "storage_vault_name") || strings.Contains(got, "file_cache_ttl_seconds") {
+			t.Fatalf("coupled properties were not stripped from MTMV:\n%s", got)
+		}
+		if !strings.Contains(got, `"compression" = "zstd"`) || !strings.Contains(got, `"colocate_with" = "cg_patients"`) {
+			t.Fatalf("expected non-coupled MTMV properties preserved:\n%s", got)
+		}
+		wantBody := "AS\nSELECT patient_id, COUNT(*) AS cnt\nFROM internal.tenant_duke.patients\nGROUP BY patient_id;"
+		if !strings.HasSuffix(got, wantBody) {
+			t.Fatalf("expected AS SELECT body preserved unchanged:\ngot:\n%s", got)
+		}
+	})
+
+	t.Run("mtmv_full_strip_removes_properties_block_and_keeps_select", func(t *testing.T) {
+		in := `CREATE MATERIALIZED VIEW internal.tenant_duke.mv_events
+BUILD IMMEDIATE REFRESH COMPLETE ON MANUAL
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES (
+    "storage_vault_name" = "azra_vault",
+    "file_cache_ttl_seconds" = "86400"
+)
+AS SELECT id, created_at FROM internal.tenant_duke.events;`
+		got := doris.StripCoupledModeCreateTableProperties(in)
+		if strings.Contains(strings.ToUpper(got), "PROPERTIES") {
+			t.Fatalf("expected entire MTMV PROPERTIES block removed:\n%s", got)
+		}
+		wantBody := "\nAS SELECT id, created_at FROM internal.tenant_duke.events;"
+		if !strings.HasSuffix(got, wantBody) {
+			t.Fatalf("expected AS SELECT body intact:\ngot:\n%s", got)
+		}
+	})
+
+	t.Run("mtmv_trivia_and_ignores_create_view_or_post_as_properties", func(t *testing.T) {
+		createView := `CREATE VIEW internal.tenant_duke.vw_props AS SELECT id FROM internal.tenant_duke.t;`
+		if got := doris.StripCoupledModeCreateTableProperties(createView); got != createView {
+			t.Fatalf("expected CREATE VIEW unchanged:\ngot:  %s\nwant: %s", got, createView)
+		}
+		createViewWithPropsToken := `CREATE OR REPLACE VIEW internal.tenant_duke.vw_props2 AS SELECT PROPERTIES ("storage_vault_name" = "v1") AS x FROM internal.tenant_duke.t;`
+		if got := doris.StripCoupledModeCreateTableProperties(createViewWithPropsToken); got != createViewWithPropsToken {
+			t.Fatalf("expected CREATE VIEW with PROPERTIES after AS unchanged:\ngot:  %s\nwant: %s", got, createViewWithPropsToken)
+		}
+
+		mtmvPostAS := "CREATE /* c1 */ MATERIALIZED -- c2\n VIEW internal.tenant_duke.mv_post_as " +
+			`BUILD IMMEDIATE REFRESH AUTO ON MANUAL DISTRIBUTED BY HASH(id) BUCKETS 4 ` +
+			`PROPERTIES ("storage_vault_name" = "v1", "compression" = "zstd") ` +
+			`AS SELECT id, PROPERTIES ("storage_vault_name" = "v1") AS raw_props FROM internal.tenant_duke.t;`
+		got := doris.StripCoupledModeCreateTableProperties(mtmvPostAS)
+		if !strings.Contains(got, `PROPERTIES ("compression" = "zstd")`) {
+			t.Fatalf("expected header PROPERTIES partially stripped:\n%s", got)
+		}
+		wantTail := `AS SELECT id, PROPERTIES ("storage_vault_name" = "v1") AS raw_props FROM internal.tenant_duke.t;`
+		if !strings.HasSuffix(got, wantTail) {
+			t.Fatalf("expected PROPERTIES token after AS to remain untouched:\n%s", got)
+		}
+
+		for _, unchanged := range []string{
+			`CREATE INDEX idx_a ON internal.tenant_duke.t (id) PROPERTIES ("storage_vault_name" = "v1");`,
+			`CREATE /* unclosed`,
+			`CREATE MATERIALIZED /* unclosed`,
+			`CREATE MATERIALIZED`,
+			`CREATE`,
+		} {
+			if got := doris.StripCoupledModeCreateTableProperties(unchanged); got != unchanged {
+				t.Errorf("expected statement unchanged:\nwant: %s\ngot:  %s", unchanged, got)
+			}
 		}
 	})
 }
@@ -381,6 +465,12 @@ func TestStage1B_NormalizeSecurityAndEdgeCases(t *testing.T) {
 		got := doris.StripCoupledModeCreateTableProperties(commentBeforeProps)
 		if !strings.Contains(got, "-- trailing comment\n;") {
 			t.Errorf("expected newline after line comment before semicolon to be preserved:\n%s", got)
+		}
+
+		crlfCommentBeforeMVProps := "CREATE MATERIALIZED VIEW internal.tenant_a.mv -- header\r\nPROPERTIES (\"storage_vault_name\" = \"v1\") AS SELECT id FROM internal.tenant_a.t;"
+		gotCRLF := doris.StripCoupledModeCreateTableProperties(crlfCommentBeforeMVProps)
+		if !strings.Contains(gotCRLF, "-- header\r\n AS SELECT id FROM internal.tenant_a.t;") {
+			t.Errorf("expected CRLF terminator after line comment to stay intact before AS SELECT:\n%q", gotCRLF)
 		}
 
 		commentBeforeComma := "CREATE TABLE internal.tenant_a.t (\n    id INT\n)\nPROPERTIES (\n    \"replication_num\" = \"1\" -- keep comment\n    , \"storage_vault_name\" = \"v1\",\n    \"enable_unique_key_merge_on_write\" = \"true\"\n);"

@@ -19,7 +19,7 @@ import (
 )
 
 // OperatorVersion is recorded in atlas_schema_revisions.operator_version.
-const OperatorVersion = "atlas-doris/v0.4.2"
+const OperatorVersion = "atlas-doris/v0.4.3"
 
 // DefaultLegacyRevisionsTable is the pre-Atlas tenant-worker revisions table checked
 // during scoped cutover when atlas_schema_revisions has no rows for the chain scope.
@@ -645,7 +645,7 @@ func (e *Executor) statusFromFiles(ctx context.Context, files []MigrationFile) (
 	var pending []MigrationFile
 	for _, f := range files {
 		if rev, ok := appliedByVersion[f.Version]; ok {
-			if rev.Hash != "" && f.Hash != "" && rev.Hash != f.Hash && !canReplaceUnappliedFailedRevision(rev) {
+			if rev.Hash != "" && f.Hash != "" && rev.Hash != f.Hash && !CanReplaceUnappliedFailedRevision(rev) {
 				return nil, fmt.Errorf("applied migration %s (%s) checksum mismatch: db has %s, atlas.sum has %s", f.Version, f.Name, rev.Hash, f.Hash)
 			}
 			if rev.Error == "" {
@@ -787,13 +787,15 @@ func (e *Executor) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, 
 		pendingAsyncWait := false
 		var pendingBaselineJobID int64
 		hasPersistedAsyncMarker := false
+		resumingFailedRevision := false
 		if rev, ok := appliedByVersion[f.Version]; ok {
-			if rev.Hash != "" && f.Hash != "" && rev.Hash != f.Hash && !canReplaceUnappliedFailedRevision(rev) {
+			if rev.Hash != "" && f.Hash != "" && rev.Hash != f.Hash && !CanReplaceUnappliedFailedRevision(rev) {
 				return nil, fmt.Errorf("applied migration %s (%s) checksum mismatch: db has %s, atlas.sum has %s", f.Version, f.Name, rev.Hash, f.Hash)
 			}
 			if rev.Error == "" {
 				continue
 			}
+			resumingFailedRevision = rev.Hash == "" || rev.Hash == f.Hash
 			if markerIdx, jobID, ok := parseAsyncPendingMarker(rev.Error); ok {
 				resumeOffset = markerIdx
 				pendingAsyncWait = true
@@ -928,6 +930,10 @@ func (e *Executor) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, 
 				continue
 			}
 
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+
 			var baselineJobID int64
 			if isAsyncStmt {
 				var snapErr error
@@ -948,6 +954,11 @@ func (e *Executor) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, 
 					_, execErr = execCfg.querier.ExecContext(ctx, stmtSQL)
 				}
 			}
+			skippedDuplicateAddCol := false
+			if execErr != nil && resumingFailedRevision && st.Kind == doris.StmtAlterTableAddColumn && isDuplicateColumnErr(execErr) {
+				execErr = nil
+				skippedDuplicateAddCol = true
+			}
 			if execErr != nil {
 				failErr := fmt.Errorf("migration %s failed on %q: %w", f.Name, stmtSQL, execErr)
 				if cpErr := execCfg.recordRevisionCheckpoint(ctx, RevisionRecord{
@@ -967,9 +978,11 @@ func (e *Executor) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, 
 				}
 				return nil, failErr
 			}
-			res.ExecutedSQL = append(res.ExecutedSQL, stmtSQL)
+			if !skippedDuplicateAddCol {
+				res.ExecutedSQL = append(res.ExecutedSQL, stmtSQL)
+			}
 
-			if isAsyncStmt {
+			if isAsyncStmt && !skippedDuplicateAddCol {
 				// Persist explicit ASYNC_PENDING marker immediately after submitting the async DDL
 				// so transient poll failures, timeouts, or NonBlocking returns never re-execute DDL.
 				if cpErr := execCfg.recordRevisionCheckpoint(ctx, RevisionRecord{
@@ -1557,7 +1570,20 @@ func isDeterministicServerRejection(errStr string) bool {
 	return strings.HasPrefix(errStr, "doris async schema change job for ")
 }
 
-func canReplaceUnappliedFailedRevision(rev RevisionRecord) bool {
+func isDuplicateColumnErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "conflicts with existing iceberg field") ||
+		strings.Contains(lower, "duplicate column name") ||
+		strings.Contains(lower, "already exists in table") ||
+		strings.Contains(lower, "column already exists")
+}
+
+// CanReplaceUnappliedFailedRevision reports whether rev failed deterministically on statement 0
+// without mutating Doris state, so a corrected migration file checksum may replace it.
+func CanReplaceUnappliedFailedRevision(rev RevisionRecord) bool {
 	if rev.Error == "" || rev.Applied > 0 {
 		return false
 	}

@@ -2791,3 +2791,238 @@ func TestExecutor_RehashUnappliedFailedRevision(t *testing.T) {
 		})
 	}
 }
+
+type hookQuerier struct {
+	*mockQuerier
+	onExec func(ctx context.Context, query string, args ...any) (sql.Result, error, bool)
+}
+
+func (h *hookQuerier) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if h.onExec != nil {
+		if res, err, handled := h.onExec(ctx, query, args...); handled {
+			return res, err
+		}
+	}
+	return h.mockQuerier.ExecContext(ctx, query, args...)
+}
+
+func TestCanReplaceUnappliedFailedRevision(t *testing.T) {
+	cases := []struct {
+		name string
+		rec  migrate.RevisionRecord
+		want bool
+	}{
+		{
+			name: "mysql_1105_zero_applied",
+			rec:  migrate.RevisionRecord{Applied: 0, Error: "Error 1105 (HY000): errCode = 2, detailMessage = no viable alternative"},
+			want: true,
+		},
+		{
+			name: "mysql_1064_zero_applied",
+			rec:  migrate.RevisionRecord{Applied: 0, Error: "Error 1064: syntax error"},
+			want: true,
+		},
+		{
+			name: "terminal_async_failed_zero_applied",
+			rec:  migrate.RevisionRecord{Applied: 0, Error: `doris async schema change job for "internal.t.a" was FAILED: cancelled`},
+			want: true,
+		},
+		{
+			name: "applied_positive_rejected",
+			rec:  migrate.RevisionRecord{Applied: 1, Error: "Error 1105: something"},
+			want: false,
+		},
+		{
+			name: "async_pending_rejected",
+			rec:  migrate.RevisionRecord{Applied: 0, Error: "ASYNC_PENDING:0:42"},
+			want: false,
+		},
+		{
+			name: "in_progress_rejected",
+			rec:  migrate.RevisionRecord{Applied: 0, Error: "IN_PROGRESS:0"},
+			want: false,
+		},
+		{
+			name: "timeout_rejected",
+			rec:  migrate.RevisionRecord{Applied: 0, Error: "context deadline exceeded"},
+			want: false,
+		},
+		{
+			name: "no_error_rejected",
+			rec:  migrate.RevisionRecord{Applied: 0, Error: ""},
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := migrate.CanReplaceUnappliedFailedRevision(tc.rec); got != tc.want {
+				t.Errorf("CanReplaceUnappliedFailedRevision(%+v) = %v, want %v", tc.rec, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestExecutor_ResumedDuplicateAddColumnAndCheckpointGrace(t *testing.T) {
+	mfs := buildTestMigrationFS(t, map[string]string{
+		"20261203000000_base.sql": strings.Join([]string{
+			"CREATE TABLE internal.t.patients (id VARCHAR(64) NOT NULL) UNIQUE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1;",
+			"CREATE TABLE azra_lake.t.qct (id VARCHAR(64)) ENGINE=iceberg;",
+		}, "\n") + "\n",
+		"20261204000000_add_cols.sql": strings.Join([]string{
+			"ALTER TABLE azra_lake.t.qct ADD COLUMN origin_source_record_id VARCHAR(64);",
+			"ALTER TABLE internal.t.patients ADD COLUMN name_suffix VARCHAR(16);",
+			"ALTER TABLE azra_lake.t.qct ADD COLUMN identity_staleness_flag VARCHAR(32);",
+		}, "\n") + "\n",
+	})
+	st, err := migrate.NewExecutorWithQuerier(&mockQuerier{}, "internal.t", migrate.WithIcebergCatalog("azra_lake")).StatusFS(context.Background(), mfs)
+	if err != nil || len(st.Pending) != 2 {
+		t.Fatalf("StatusFS: err=%v st=%+v", err, st)
+	}
+	baseHash := st.Pending[0].Hash
+	fileHash := st.Pending[1].Hash
+
+	t.Run("resumed_failed_revision_skips_duplicate_add_column_iceberg_and_olap", func(t *testing.T) {
+		base := &mockQuerier{
+			revisions: []migrate.RevisionRecord{
+				{
+					Version:     "20261203000000",
+					Description: "base",
+					Applied:     2,
+					Total:       2,
+					Error:       "",
+					Hash:        baseHash,
+				},
+				{
+					Version:     "20261204000000",
+					Description: "add_cols",
+					Applied:     0,
+					Total:       3,
+					Error:       "context deadline exceeded",
+					Hash:        fileHash,
+				},
+			},
+			showState: "FINISHED",
+		}
+		q := &hookQuerier{
+			mockQuerier: base,
+			onExec: func(ctx context.Context, query string, args ...any) (sql.Result, error, bool) {
+				if strings.Contains(query, "ADD COLUMN origin_source_record_id") {
+					base.execLog = append(base.execLog, query)
+					return nil, errors.New("Error 1105 (HY000): errCode = 2, detailMessage = Cannot add column 'origin_source_record_id': conflicts with existing Iceberg field 'origin_source_record_id' (case-insensitive)"), true
+				}
+				if strings.Contains(query, "ADD COLUMN name_suffix") {
+					base.execLog = append(base.execLog, query)
+					return nil, errors.New("Error 1105 (HY000): errCode = 2, detailMessage = Duplicate column name 'name_suffix'"), true
+				}
+				return nil, nil, false
+			},
+		}
+
+		exec := migrate.NewExecutorWithQuerier(q, "internal.t", migrate.WithIcebergCatalog("azra_lake"))
+		res, err := exec.Apply(context.Background(), migrate.ApplyOptions{FS: mfs, NonBlocking: true})
+		if err != nil {
+			t.Fatalf("expected resumed Apply to tolerate duplicate ADD COLUMN errors, got %v", err)
+		}
+		if len(res.AppliedFiles) != 1 || res.AppliedFiles[0] != "20261204000000_add_cols.sql" {
+			t.Fatalf("unexpected AppliedFiles: %+v", res)
+		}
+		// Only stmt 2 (identity_staleness_flag) executed newly; stmt 0 and 1 were tolerated as already present.
+		if len(res.ExecutedSQL) != 1 || !strings.Contains(res.ExecutedSQL[0], "identity_staleness_flag") {
+			t.Fatalf("expected only identity_staleness_flag in ExecutedSQL, got %+v", res.ExecutedSQL)
+		}
+		// Ensure skipped OLAP ADD COLUMN did not trigger post-exec completion polling beyond the single pre-exec watermark query.
+		alterPolls := 0
+		for _, qSQL := range base.queryLog {
+			if strings.HasPrefix(qSQL, "SHOW ALTER TABLE COLUMN") {
+				alterPolls++
+			}
+		}
+		if alterPolls != 1 {
+			t.Fatalf("expected only 1 pre-exec watermark SHOW ALTER TABLE COLUMN query, got %d (%v)", alterPolls, base.queryLog)
+		}
+		if len(base.revisions) != 2 || base.revisions[1].Error != "" || base.revisions[1].Applied != 3 {
+			t.Fatalf("expected clean applied=3/3 revision, got %+v", base.revisions)
+		}
+	})
+
+	t.Run("fresh_migration_still_fails_on_duplicate_add_column", func(t *testing.T) {
+		base := &mockQuerier{
+			revisions: []migrate.RevisionRecord{
+				{
+					Version:     "20261203000000",
+					Description: "base",
+					Applied:     2,
+					Total:       2,
+					Error:       "",
+					Hash:        baseHash,
+				},
+			},
+		}
+		q := &hookQuerier{
+			mockQuerier: base,
+			onExec: func(ctx context.Context, query string, args ...any) (sql.Result, error, bool) {
+				if strings.Contains(query, "ADD COLUMN origin_source_record_id") {
+					base.execLog = append(base.execLog, query)
+					return nil, errors.New("Error 1105 (HY000): errCode = 2, detailMessage = Cannot add column 'origin_source_record_id': conflicts with existing Iceberg field 'origin_source_record_id' (case-insensitive)"), true
+				}
+				return nil, nil, false
+			},
+		}
+
+		exec := migrate.NewExecutorWithQuerier(q, "internal.t", migrate.WithIcebergCatalog("azra_lake"))
+		_, err := exec.Apply(context.Background(), migrate.ApplyOptions{FS: mfs})
+		if err == nil || !strings.Contains(err.Error(), "conflicts with existing Iceberg field") {
+			t.Fatalf("expected fresh migration to fail on duplicate ADD COLUMN, got %v", err)
+		}
+	})
+
+	t.Run("checkpoint_persists_with_grace_ctx_when_caller_ctx_cancels_after_ddl", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		base := &mockQuerier{
+			revisions: []migrate.RevisionRecord{
+				{
+					Version:     "20261203000000",
+					Description: "base",
+					Applied:     2,
+					Total:       2,
+					Error:       "",
+					Hash:        baseHash,
+				},
+			},
+		}
+		var checkpointCtxErrs []error
+		q := &hookQuerier{
+			mockQuerier: base,
+			onExec: func(execCtx context.Context, query string, args ...any) (sql.Result, error, bool) {
+				if strings.Contains(query, "ADD COLUMN origin_source_record_id") {
+					res, err := base.ExecContext(execCtx, query, args...)
+					// Simulate caller context expiring right as stmt 0 completes in Iceberg.
+					cancel()
+					return res, err, true
+				}
+				if strings.HasPrefix(query, "INSERT INTO ") && strings.Contains(query, "atlas_schema_revisions") {
+					checkpointCtxErrs = append(checkpointCtxErrs, execCtx.Err())
+				}
+				return nil, nil, false
+			},
+		}
+
+		exec := migrate.NewExecutorWithQuerier(q, "internal.t", migrate.WithIcebergCatalog("azra_lake"))
+		_, err := exec.Apply(ctx, migrate.ApplyOptions{FS: mfs})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected Apply to stop with context.Canceled before stmt 1, got %v", err)
+		}
+		if len(checkpointCtxErrs) == 0 || checkpointCtxErrs[0] != nil {
+			t.Fatalf("expected checkpoint INSERT to receive non-canceled grace ctx, got errs %v", checkpointCtxErrs)
+		}
+		if len(base.revisions) != 2 || base.revisions[1].Applied != 1 {
+			t.Fatalf("expected Applied=1 persisted in revision checkpoint despite canceled caller ctx, got %+v", base.revisions)
+		}
+		for _, sqlStmt := range base.execLog {
+			if strings.Contains(sqlStmt, "ADD COLUMN name_suffix") {
+				t.Fatalf("expected stmt 1 not to execute after caller ctx canceled, got %s", sqlStmt)
+			}
+		}
+	})
+}

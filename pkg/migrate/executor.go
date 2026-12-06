@@ -19,7 +19,7 @@ import (
 )
 
 // OperatorVersion is recorded in atlas_schema_revisions.operator_version.
-const OperatorVersion = "atlas-doris/v0.4.1"
+const OperatorVersion = "atlas-doris/v0.4.2"
 
 // DefaultLegacyRevisionsTable is the pre-Atlas tenant-worker revisions table checked
 // during scoped cutover when atlas_schema_revisions has no rows for the chain scope.
@@ -645,7 +645,7 @@ func (e *Executor) statusFromFiles(ctx context.Context, files []MigrationFile) (
 	var pending []MigrationFile
 	for _, f := range files {
 		if rev, ok := appliedByVersion[f.Version]; ok {
-			if rev.Hash != "" && f.Hash != "" && rev.Hash != f.Hash {
+			if rev.Hash != "" && f.Hash != "" && rev.Hash != f.Hash && !canReplaceUnappliedFailedRevision(rev) {
 				return nil, fmt.Errorf("applied migration %s (%s) checksum mismatch: db has %s, atlas.sum has %s", f.Version, f.Name, rev.Hash, f.Hash)
 			}
 			if rev.Error == "" {
@@ -788,7 +788,7 @@ func (e *Executor) Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, 
 		var pendingBaselineJobID int64
 		hasPersistedAsyncMarker := false
 		if rev, ok := appliedByVersion[f.Version]; ok {
-			if rev.Hash != "" && f.Hash != "" && rev.Hash != f.Hash {
+			if rev.Hash != "" && f.Hash != "" && rev.Hash != f.Hash && !canReplaceUnappliedFailedRevision(rev) {
 				return nil, fmt.Errorf("applied migration %s (%s) checksum mismatch: db has %s, atlas.sum has %s", f.Version, f.Name, rev.Hash, f.Hash)
 			}
 			if rev.Error == "" {
@@ -1546,6 +1546,28 @@ func isPendingAsyncError(errStr string) bool {
 		return true
 	}
 	return strings.Contains(strings.ToLower(errStr), strings.ToLower(ErrAsyncJobPending.Error()))
+}
+
+var mysqlErrorPrefixRe = regexp.MustCompile(`^Error [0-9]+[: (]`)
+
+func isDeterministicServerRejection(errStr string) bool {
+	if mysqlErrorPrefixRe.MatchString(errStr) {
+		return true
+	}
+	return strings.HasPrefix(errStr, "doris async schema change job for ")
+}
+
+func canReplaceUnappliedFailedRevision(rev RevisionRecord) bool {
+	if rev.Error == "" || rev.Applied > 0 {
+		return false
+	}
+	if _, _, ok := parseAsyncPendingMarker(rev.Error); ok {
+		return false
+	}
+	if isPendingAsyncError(rev.Error) || strings.HasPrefix(rev.Error, inProgressErrorPrefix) {
+		return false
+	}
+	return isDeterministicServerRejection(rev.Error)
 }
 
 var chainScopeRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)

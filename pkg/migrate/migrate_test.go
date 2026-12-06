@@ -2112,11 +2112,11 @@ func TestStage1B_MigrateSecurityRuntimeAndCutover(t *testing.T) {
 			t.Errorf("expected StatusFS on nil querier to fail")
 		}
 
-		// Failed revision with mismatched hash must trigger checksum mismatch in StatusFS
+		// Partially applied failed revision with mismatched hash must trigger checksum mismatch in StatusFS
 		q := &mockQuerier{
 			revisions: []migrate.RevisionRecord{
 				{Version: "20261115000000", Error: "", Hash: ""}, // simulate applied ok before checking next, OR force real hash:
-				{Version: "20261115000001", Error: "failed", Hash: "h1:wronghash"},
+				{Version: "20261115000001", Applied: 1, Error: "failed", Hash: "h1:wronghash"},
 			},
 		}
 		exec := migrate.NewExecutorWithQuerier(q, "internal")
@@ -2630,4 +2630,135 @@ func TestCodeRabbitPR7_MigrateAndDirFixes(t *testing.T) {
 			t.Errorf("expected atlas.sum opened exactly once into snapshot, got %d opens", got)
 		}
 	})
+}
+
+func TestExecutor_RehashUnappliedFailedRevision(t *testing.T) {
+	ctx := context.Background()
+	mfs := buildTestMigrationFS(t, map[string]string{
+		"20261115000000_init.sql": strings.Join([]string{
+			"CREATE TABLE internal.t.a (id INT) DISTRIBUTED BY HASH(id) BUCKETS 1;",
+			"CREATE TABLE internal.t.b (id INT) DISTRIBUTED BY HASH(id) BUCKETS 1;",
+		}, "\n") + "\n",
+	})
+
+	t.Run("allows_rehash_when_failed_with_zero_applied_statements", func(t *testing.T) {
+		q := &mockQuerier{
+			revisions: []migrate.RevisionRecord{
+				{
+					Version:     "20261115000000",
+					Description: "init",
+					Applied:     0,
+					Total:       2,
+					Error:       "Error 1064: syntax error near bad SQL",
+					Hash:        "h1:oldfailedhash",
+				},
+			},
+		}
+		exec := migrate.NewExecutorWithQuerier(q, "internal.t")
+
+		st, err := exec.StatusFS(ctx, mfs)
+		if err != nil {
+			t.Fatalf("StatusFS failed: %v", err)
+		}
+		if st.Status != "PENDING" || st.Next != "20261115000000" || len(st.Pending) != 1 {
+			t.Fatalf("expected version 20261115000000 to be pending, got %+v", st)
+		}
+		expectedHash := st.Pending[0].Hash
+		if expectedHash == "" || expectedHash == "h1:oldfailedhash" {
+			t.Fatalf("unexpected pending file hash: %q", expectedHash)
+		}
+
+		res, err := exec.Apply(ctx, migrate.ApplyOptions{FS: mfs})
+		if err != nil {
+			t.Fatalf("Apply failed: %v", err)
+		}
+		if len(res.AppliedFiles) != 1 || res.AppliedFiles[0] != "20261115000000_init.sql" {
+			t.Fatalf("unexpected AppliedFiles: %+v", res.AppliedFiles)
+		}
+		if len(res.ExecutedSQL) != 2 {
+			t.Fatalf("expected both statements executed from statement 0, got %d: %v", len(res.ExecutedSQL), res.ExecutedSQL)
+		}
+		if len(q.revisions) != 1 {
+			t.Fatalf("expected 1 revision record, got %d", len(q.revisions))
+		}
+		rec := q.revisions[0]
+		if rec.Error != "" || rec.Applied != 2 || rec.Total != 2 || rec.Hash != expectedHash || rec.OperatorVersion != migrate.OperatorVersion {
+			t.Fatalf("expected clean updated revision with new hash %q, got %+v", expectedHash, rec)
+		}
+	})
+
+	rejectCases := []struct {
+		name string
+		rec  migrate.RevisionRecord
+	}{
+		{
+			name: "applied_zero_async_pending_marker",
+			rec: migrate.RevisionRecord{
+				Version: "20261115000000",
+				Applied: 0,
+				Total:   2,
+				Error:   "ASYNC_PENDING:0:42",
+				Hash:    "h1:oldhash",
+			},
+		},
+		{
+			name: "applied_zero_err_async_job_pending",
+			rec: migrate.RevisionRecord{
+				Version: "20261115000000",
+				Applied: 0,
+				Total:   2,
+				Error:   migrate.ErrAsyncJobPending.Error(),
+				Hash:    "h1:oldhash",
+			},
+		},
+		{
+			name: "applied_zero_in_progress_marker",
+			rec: migrate.RevisionRecord{
+				Version: "20261115000000",
+				Applied: 0,
+				Total:   2,
+				Error:   "IN_PROGRESS:0",
+				Hash:    "h1:oldhash",
+			},
+		},
+		{
+			name: "applied_positive_failed",
+			rec: migrate.RevisionRecord{
+				Version: "20261115000000",
+				Applied: 1,
+				Total:   2,
+				Error:   "failed",
+				Hash:    "h1:oldhash",
+			},
+		},
+		{
+			name: "applied_zero_clean_no_error",
+			rec: migrate.RevisionRecord{
+				Version: "20261115000000",
+				Applied: 0,
+				Total:   2,
+				Error:   "",
+				Hash:    "h1:oldhash",
+			},
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run("rejects_"+tc.name, func(t *testing.T) {
+			q := &mockQuerier{revisions: []migrate.RevisionRecord{tc.rec}}
+			exec := migrate.NewExecutorWithQuerier(q, "internal.t")
+
+			if _, err := exec.StatusFS(ctx, mfs); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+				t.Errorf("StatusFS expected checksum mismatch, got %v", err)
+			}
+			if _, err := exec.Apply(ctx, migrate.ApplyOptions{FS: mfs}); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+				t.Errorf("Apply expected checksum mismatch, got %v", err)
+			}
+			for _, sqlStmt := range q.execLog {
+				if strings.Contains(sqlStmt, "CREATE TABLE internal.t.") {
+					t.Fatalf("expected no migration DDL executed on checksum mismatch, got %s", sqlStmt)
+				}
+			}
+		})
+	}
 }

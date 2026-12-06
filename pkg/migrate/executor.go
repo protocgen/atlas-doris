@@ -1548,6 +1548,15 @@ func isPendingAsyncError(errStr string) bool {
 	return strings.Contains(strings.ToLower(errStr), strings.ToLower(ErrAsyncJobPending.Error()))
 }
 
+var mysqlErrorPrefixRe = regexp.MustCompile(`^Error [0-9]+[: (]`)
+
+func isDeterministicServerRejection(errStr string) bool {
+	if mysqlErrorPrefixRe.MatchString(errStr) {
+		return true
+	}
+	return strings.HasPrefix(errStr, "doris async schema change job for ")
+}
+
 func canReplaceUnappliedFailedRevision(rev RevisionRecord) bool {
 	if rev.Error == "" || rev.Applied > 0 {
 		return false
@@ -1558,7 +1567,7 @@ func canReplaceUnappliedFailedRevision(rev RevisionRecord) bool {
 	if isPendingAsyncError(rev.Error) || strings.HasPrefix(rev.Error, inProgressErrorPrefix) {
 		return false
 	}
-	return true
+	return isDeterministicServerRejection(rev.Error)
 }
 
 var chainScopeRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)

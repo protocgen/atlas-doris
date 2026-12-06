@@ -2641,51 +2641,60 @@ func TestExecutor_RehashUnappliedFailedRevision(t *testing.T) {
 		}, "\n") + "\n",
 	})
 
-	t.Run("allows_rehash_when_failed_with_zero_applied_statements", func(t *testing.T) {
-		q := &mockQuerier{
-			revisions: []migrate.RevisionRecord{
-				{
-					Version:     "20261115000000",
-					Description: "init",
-					Applied:     0,
-					Total:       2,
-					Error:       "Error 1064: syntax error near bad SQL",
-					Hash:        "h1:oldfailedhash",
+	for _, tc := range []struct {
+		name   string
+		errMsg string
+	}{
+		{"mysql_1064", "Error 1064: syntax error near bad SQL"},
+		{"mysql_1105", "Error 1105 (HY000): errCode = 2, detailMessage = Unknown properties"},
+		{"async_job_failed", `doris async schema change job for "internal.t.a" was FAILED: cancelled by user`},
+	} {
+		t.Run("allows_rehash_when_failed_with_zero_applied_"+tc.name, func(t *testing.T) {
+			q := &mockQuerier{
+				revisions: []migrate.RevisionRecord{
+					{
+						Version:     "20261115000000",
+						Description: "init",
+						Applied:     0,
+						Total:       2,
+						Error:       tc.errMsg,
+						Hash:        "h1:oldfailedhash",
+					},
 				},
-			},
-		}
-		exec := migrate.NewExecutorWithQuerier(q, "internal.t")
+			}
+			exec := migrate.NewExecutorWithQuerier(q, "internal.t")
 
-		st, err := exec.StatusFS(ctx, mfs)
-		if err != nil {
-			t.Fatalf("StatusFS failed: %v", err)
-		}
-		if st.Status != "PENDING" || st.Next != "20261115000000" || len(st.Pending) != 1 {
-			t.Fatalf("expected version 20261115000000 to be pending, got %+v", st)
-		}
-		expectedHash := st.Pending[0].Hash
-		if expectedHash == "" || expectedHash == "h1:oldfailedhash" {
-			t.Fatalf("unexpected pending file hash: %q", expectedHash)
-		}
+			st, err := exec.StatusFS(ctx, mfs)
+			if err != nil {
+				t.Fatalf("StatusFS failed: %v", err)
+			}
+			if st.Status != "PENDING" || st.Next != "20261115000000" || len(st.Pending) != 1 {
+				t.Fatalf("expected version 20261115000000 to be pending, got %+v", st)
+			}
+			expectedHash := st.Pending[0].Hash
+			if expectedHash == "" || expectedHash == "h1:oldfailedhash" {
+				t.Fatalf("unexpected pending file hash: %q", expectedHash)
+			}
 
-		res, err := exec.Apply(ctx, migrate.ApplyOptions{FS: mfs})
-		if err != nil {
-			t.Fatalf("Apply failed: %v", err)
-		}
-		if len(res.AppliedFiles) != 1 || res.AppliedFiles[0] != "20261115000000_init.sql" {
-			t.Fatalf("unexpected AppliedFiles: %+v", res.AppliedFiles)
-		}
-		if len(res.ExecutedSQL) != 2 {
-			t.Fatalf("expected both statements executed from statement 0, got %d: %v", len(res.ExecutedSQL), res.ExecutedSQL)
-		}
-		if len(q.revisions) != 1 {
-			t.Fatalf("expected 1 revision record, got %d", len(q.revisions))
-		}
-		rec := q.revisions[0]
-		if rec.Error != "" || rec.Applied != 2 || rec.Total != 2 || rec.Hash != expectedHash || rec.OperatorVersion != migrate.OperatorVersion {
-			t.Fatalf("expected clean updated revision with new hash %q, got %+v", expectedHash, rec)
-		}
-	})
+			res, err := exec.Apply(ctx, migrate.ApplyOptions{FS: mfs})
+			if err != nil {
+				t.Fatalf("Apply failed: %v", err)
+			}
+			if len(res.AppliedFiles) != 1 || res.AppliedFiles[0] != "20261115000000_init.sql" {
+				t.Fatalf("unexpected AppliedFiles: %+v", res.AppliedFiles)
+			}
+			if len(res.ExecutedSQL) != 2 {
+				t.Fatalf("expected both statements executed from statement 0, got %d: %v", len(res.ExecutedSQL), res.ExecutedSQL)
+			}
+			if len(q.revisions) != 1 {
+				t.Fatalf("expected 1 revision record, got %d", len(q.revisions))
+			}
+			rec := q.revisions[0]
+			if rec.Error != "" || rec.Applied != 2 || rec.Total != 2 || rec.Hash != expectedHash || rec.OperatorVersion != migrate.OperatorVersion {
+				t.Fatalf("expected clean updated revision with new hash %q, got %+v", expectedHash, rec)
+			}
+		})
+	}
 
 	rejectCases := []struct {
 		name string
@@ -2738,6 +2747,26 @@ func TestExecutor_RehashUnappliedFailedRevision(t *testing.T) {
 				Applied: 0,
 				Total:   2,
 				Error:   "",
+				Hash:    "h1:oldhash",
+			},
+		},
+		{
+			name: "applied_zero_ambiguous_transport_eof",
+			rec: migrate.RevisionRecord{
+				Version: "20261115000000",
+				Applied: 0,
+				Total:   2,
+				Error:   "unexpected EOF",
+				Hash:    "h1:oldhash",
+			},
+		},
+		{
+			name: "applied_zero_ambiguous_timeout",
+			rec: migrate.RevisionRecord{
+				Version: "20261115000000",
+				Applied: 0,
+				Total:   2,
+				Error:   "context deadline exceeded",
 				Hash:    "h1:oldhash",
 			},
 		},

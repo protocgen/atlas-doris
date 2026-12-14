@@ -19,7 +19,7 @@ import (
 )
 
 // OperatorVersion is recorded in atlas_schema_revisions.operator_version.
-const OperatorVersion = "atlas-doris/v0.4.3"
+const OperatorVersion = "atlas-doris/v0.4.4"
 
 // DefaultLegacyRevisionsTable is the pre-Atlas tenant-worker revisions table checked
 // during scoped cutover when atlas_schema_revisions has no rows for the chain scope.
@@ -1578,6 +1578,7 @@ func isDuplicateColumnErr(err error) bool {
 	return strings.Contains(lower, "conflicts with existing iceberg field") ||
 		strings.Contains(lower, "duplicate column name") ||
 		strings.Contains(lower, "already exists in table") ||
+		strings.Contains(lower, "already exists in base table") ||
 		strings.Contains(lower, "column already exists")
 }
 

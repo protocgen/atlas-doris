@@ -2946,6 +2946,52 @@ func TestExecutor_ResumedDuplicateAddColumnAndCheckpointGrace(t *testing.T) {
 		}
 	})
 
+	t.Run("resumed_failed_revision_skips_doris4_already_exists_in_base_table", func(t *testing.T) {
+		base := &mockQuerier{
+			revisions: []migrate.RevisionRecord{
+				{
+					Version:     "20261203000000",
+					Description: "base",
+					Applied:     2,
+					Total:       2,
+					Error:       "",
+					Hash:        baseHash,
+				},
+				{
+					Version:     "20261204000000",
+					Description: "add_cols",
+					Applied:     0,
+					Total:       3,
+					Error:       "Error 1105 (HY000): errCode = 2, detailMessage = Can not add column which already exists in base table: exposed_mllp_ports",
+					Hash:        fileHash,
+				},
+			},
+			showState: "FINISHED",
+		}
+		q := &hookQuerier{
+			mockQuerier: base,
+			onExec: func(ctx context.Context, query string, args ...any) (sql.Result, error, bool) {
+				if strings.Contains(query, "ADD COLUMN name_suffix") {
+					base.execLog = append(base.execLog, query)
+					return nil, errors.New("Error 1105 (HY000): errCode = 2, detailMessage = Can not add column which already exists in base table: exposed_mllp_ports"), true
+				}
+				return nil, nil, false
+			},
+		}
+
+		exec := migrate.NewExecutorWithQuerier(q, "internal.t", migrate.WithIcebergCatalog("azra_lake"))
+		res, err := exec.Apply(context.Background(), migrate.ApplyOptions{FS: mfs, NonBlocking: true})
+		if err != nil {
+			t.Fatalf("expected resumed Apply to tolerate Doris 4.x base table duplicate ADD COLUMN error, got %v", err)
+		}
+		if len(res.AppliedFiles) != 1 || res.AppliedFiles[0] != "20261204000000_add_cols.sql" {
+			t.Fatalf("unexpected AppliedFiles: %+v", res)
+		}
+		if len(base.revisions) != 2 || base.revisions[1].Error != "" || base.revisions[1].Applied != base.revisions[1].Total {
+			t.Fatalf("expected clean applied=3/3 revision, got %+v", base.revisions)
+		}
+	})
+
 	t.Run("fresh_migration_still_fails_on_duplicate_add_column", func(t *testing.T) {
 		base := &mockQuerier{
 			revisions: []migrate.RevisionRecord{

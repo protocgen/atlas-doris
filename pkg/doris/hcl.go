@@ -374,20 +374,37 @@ func FormatTableHCL(t *TableDef) string {
 		switch strings.ToUpper(t.Partition.Kind) {
 		case "LIST":
 			b.WriteString("  partition_by_list {\n")
-			fmt.Fprintf(&b, "    columns = %s\n", formatHCLColRefList(t.Partition.Columns))
+			if t.Partition.Auto {
+				b.WriteString("    auto = true\n")
+			}
+			if expr := strings.TrimSpace(t.Partition.RawExpr); expr != "" {
+				fmt.Fprintf(&b, "    spec = %q\n", expr)
+			} else {
+				fmt.Fprintf(&b, "    columns = %s\n", formatHCLColRefList(t.Partition.Columns))
+			}
 			if raw := strings.TrimSpace(t.Partition.PartitionsRaw); raw != "" && raw != "()" {
 				fmt.Fprintf(&b, "    partitions = %q\n", raw)
 			}
 			b.WriteString("  }\n")
 		case "RANGE":
 			b.WriteString("  partition_by_range {\n")
-			fmt.Fprintf(&b, "    columns = %s\n", formatHCLColRefList(t.Partition.Columns))
+			if t.Partition.Auto {
+				b.WriteString("    auto = true\n")
+			}
+			if expr := strings.TrimSpace(t.Partition.RawExpr); expr != "" {
+				fmt.Fprintf(&b, "    spec = %q\n", expr)
+			} else {
+				fmt.Fprintf(&b, "    columns = %s\n", formatHCLColRefList(t.Partition.Columns))
+			}
 			if raw := strings.TrimSpace(t.Partition.PartitionsRaw); raw != "" && raw != "()" {
 				fmt.Fprintf(&b, "    partitions = %q\n", raw)
 			}
 			b.WriteString("  }\n")
 		case "EXPR":
 			b.WriteString("  partition_by {\n")
+			if t.Partition.Auto {
+				b.WriteString("    auto = true\n")
+			}
 			fmt.Fprintf(&b, "    spec = %q\n", strings.TrimSpace(t.Partition.RawExpr))
 			b.WriteString("  }\n")
 		}
@@ -1010,6 +1027,7 @@ func parseHCLPartitionBlock(blockKind, body string) (*PartitionClause, error) {
 
 	var kind, spec, partitions string
 	var cols []string
+	var auto bool
 	switch blockKind {
 	case "partition_by_list":
 		kind = "LIST"
@@ -1019,6 +1037,12 @@ func parseHCLPartitionBlock(blockKind, body string) (*PartitionClause, error) {
 
 	for _, kv := range kvs {
 		switch kv.Key {
+		case "auto":
+			b, err := strconv.ParseBool(strings.ToLower(strings.TrimSpace(unquoteHCLString(kv.Value))))
+			if err != nil {
+				return nil, fmt.Errorf("%s: invalid auto boolean %q: %w", blockKind, kv.Value, err)
+			}
+			auto = b
 		case "kind", "type":
 			kind = strings.ToUpper(strings.TrimSpace(unquoteHCLString(kv.Value)))
 		case "columns":
@@ -1038,18 +1062,25 @@ func parseHCLPartitionBlock(blockKind, body string) (*PartitionClause, error) {
 
 	switch strings.ToUpper(kind) {
 	case "LIST", "RANGE":
+		rawExpr := ""
 		if len(cols) == 0 && spec != "" {
-			cols = parseIdentList(spec)
+			if strings.Contains(spec, "(") {
+				rawExpr = spec
+			} else {
+				cols = parseIdentList(spec)
+			}
 		}
-		if len(cols) == 0 {
+		if len(cols) == 0 && rawExpr == "" {
 			return nil, fmt.Errorf("%s: missing partition columns", blockKind)
 		}
 		if partitions == "" {
 			partitions = "()"
 		}
 		return &PartitionClause{
+			Auto:          auto,
 			Kind:          strings.ToUpper(kind),
 			Columns:       cols,
+			RawExpr:       rawExpr,
 			PartitionsRaw: partitions,
 		}, nil
 	default:
@@ -1059,6 +1090,7 @@ func parseHCLPartitionBlock(blockKind, body string) (*PartitionClause, error) {
 					partitions = "()"
 				}
 				return &PartitionClause{
+					Auto:          auto,
 					Kind:          "LIST",
 					Columns:       cols,
 					PartitionsRaw: partitions,
@@ -1070,6 +1102,7 @@ func parseHCLPartitionBlock(blockKind, body string) (*PartitionClause, error) {
 			return nil, fmt.Errorf("%s: missing partition spec or columns", blockKind)
 		}
 		return &PartitionClause{
+			Auto:    auto,
 			Kind:    "EXPR",
 			RawExpr: spec,
 		}, nil

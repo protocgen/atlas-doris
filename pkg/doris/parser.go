@@ -878,6 +878,15 @@ func findEarliestMTMVClauseAfter(header string, from int) int {
 			}
 		}
 	}
+	if start, end, ok := findTopLevelKeywordSpanCI(sub, "AUTO"); ok {
+		afterAuto := strings.TrimSpace(sub[end:])
+		if afterPart := consumeKeywordCI(afterAuto, "PARTITION"); afterPart != afterAuto {
+			afterPart = strings.TrimSpace(afterPart)
+			if consumeKeywordCI(afterPart, "BY") != afterPart && from+start < best {
+				best = from + start
+			}
+		}
+	}
 	return best
 }
 
@@ -1395,9 +1404,17 @@ func parseCreateTableTail(tbl *TableDef, tail string) error {
 			continue
 		}
 
-		// PARTITION BY ...
-		if after := consumePhraseCI(rest, "PARTITION", "BY"); after != rest {
-			after = strings.TrimSpace(after)
+		// AUTO PARTITION BY ... or PARTITION BY ...
+		isAutoPartition := false
+		partRest := rest
+		if afterAuto := consumePhraseCI(rest, "AUTO", "PARTITION", "BY"); afterAuto != rest {
+			isAutoPartition = true
+			partRest = afterAuto
+		} else if afterPart := consumePhraseCI(rest, "PARTITION", "BY"); afterPart != rest {
+			partRest = afterPart
+		}
+		if partRest != rest {
+			after := strings.TrimSpace(partRest)
 			partKind := "EXPR"
 			if afterList := consumeKeywordCI(after, "LIST"); afterList != after {
 				partKind = "LIST"
@@ -1416,9 +1433,17 @@ func parseCreateTableTail(tbl *TableDef, tail string) error {
 			}
 			rest = strings.TrimSpace(after[afterIdx:])
 
-			pc := &PartitionClause{Kind: partKind}
+			pc := &PartitionClause{
+				Auto: isAutoPartition,
+				Kind: partKind,
+			}
 			if partKind == "LIST" || partKind == "RANGE" {
-				pc.Columns = parseIdentList(inside)
+				trimmedInside := strings.TrimSpace(inside)
+				if strings.Contains(trimmedInside, "(") {
+					pc.RawExpr = trimmedInside
+				} else {
+					pc.Columns = parseIdentList(trimmedInside)
+				}
 				if strings.HasPrefix(rest, "(") {
 					partBody, afterPartBodyIdx, ok := extractBalancedParens(rest, 0)
 					if !ok {

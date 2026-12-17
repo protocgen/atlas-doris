@@ -26,6 +26,8 @@ const (
 	DORIS006_SAFE_TYPE_EVOLUTION LintRule = "DORIS006_SAFE_TYPE_EVOLUTION"
 	// DORIS007_FORBIDDEN_TYPE rejects JSONB and VARIANT column types across all tables (ADR-0008).
 	DORIS007_FORBIDDEN_TYPE LintRule = "DORIS007_FORBIDDEN_TYPE"
+	// DORIS008_CONFLICTING_PARTITION_POLICY rejects combining AUTO PARTITION BY with dynamic_partition.enable = "true".
+	DORIS008_CONFLICTING_PARTITION_POLICY LintRule = "DORIS008_CONFLICTING_PARTITION_POLICY"
 )
 
 // LintOptions configures schema and evolution lint behavior.
@@ -192,6 +194,16 @@ func lintTableKeyAndANN(t *TableDef, colByName map[string]*ColumnDef) []Violatio
 				TableName:  tblName,
 				ColumnName: seq,
 				Message:    fmt.Sprintf("function_column.sequence_col %q is only supported on UNIQUE KEY tables (found %s KEY)", seq, t.Key.Kind),
+			})
+		}
+	}
+
+	if t.Partition != nil && t.Partition.Auto {
+		if dyn, ok := t.GetProperty("dynamic_partition.enable"); ok && strings.EqualFold(strings.TrimSpace(dyn), "true") {
+			violations = append(violations, Violation{
+				Rule:      DORIS008_CONFLICTING_PARTITION_POLICY,
+				TableName: tblName,
+				Message:   `AUTO PARTITION BY cannot be combined with "dynamic_partition.enable" = "true"`,
 			})
 		}
 	}
@@ -690,7 +702,8 @@ func partitionStrategyEqual(a, b *PartitionClause) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	if !strings.EqualFold(a.Kind, b.Kind) ||
+	if a.Auto != b.Auto ||
+		!strings.EqualFold(a.Kind, b.Kind) ||
 		!stringSlicesEqual(a.Columns, b.Columns) ||
 		strings.TrimSpace(a.RawExpr) != strings.TrimSpace(b.RawExpr) {
 		return false

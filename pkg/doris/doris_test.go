@@ -2158,6 +2158,26 @@ CREATE TABLE azra_lake.tenant_a.patients (
 		if got, want := stReserved.SQL(), "ALTER TABLE internal.t.p MODIFY COLUMN `system` COMMENT \"Coding system\";"; got != want {
 			t.Errorf("reserved SQL() mismatch:\n got: %s\nwant: %s", got, want)
 		}
+
+		// ParseStatements -> FormatStatements preserves explicit empty COMMENT "" on full MODIFY COLUMN.
+		rawClear := `ALTER TABLE db.t MODIFY COLUMN note VARCHAR(256) NULL COMMENT "";`
+		parsedClear, err := doris.ParseStatements(rawClear)
+		if err != nil {
+			t.Fatalf("ParseStatements(rawClear): %v", err)
+		}
+		if len(parsedClear) != 1 || parsedClear[0].Kind != doris.StmtAlterTableModifyColumn {
+			t.Fatalf("expected 1 StmtAlterTableModifyColumn, got %+v", parsedClear)
+		}
+		if !parsedClear[0].ClearComment {
+			t.Fatalf("expected ClearComment=true for explicit COMMENT \"\", got %+v", parsedClear[0])
+		}
+		formattedClear := doris.FormatStatements(parsedClear)
+		if !strings.Contains(formattedClear, `COMMENT ""`) {
+			t.Fatalf("expected formatted SQL to preserve COMMENT \"\", got:\n%s", formattedClear)
+		}
+		if got, want := strings.TrimSpace(formattedClear), `ALTER TABLE db.t MODIFY COLUMN note VARCHAR(256) COMMENT "";`; got != want {
+			t.Fatalf("formatted clear SQL mismatch:\n got: %s\nwant: %s", got, want)
+		}
 	})
 }
 

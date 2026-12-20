@@ -926,6 +926,7 @@ CREATE WORKLOAD POLICY IF NOT EXISTS wp1;
 }
 
 func TestHCLTemplateEscapeRoundTripWithExpandEnv(t *testing.T) {
+	t.Setenv("TENANT_BUCKETS", "")
 	rawHCL := `
 schema "tenant_${TENANT_SLUG}" {
   catalog = "internal"
@@ -1022,5 +1023,74 @@ table "encounters" {
 	fmtUnexpanded := doris.FormatHCL(rawUnexpanded)
 	if !strings.Contains(fmtUnexpanded, `schema = "schema.tenant_${TENANT_SLUG}"`) {
 		t.Errorf("expected FormatHCL NOT to escape schema template var:\n%s", fmtUnexpanded)
+	}
+}
+
+func TestHCLNonLiteralFieldsPreserveDoubledSigils(t *testing.T) {
+	in := &doris.Schema{
+		Databases: []*doris.DatabaseDef{{
+			Catalog:     "internal",
+			Name:        "tenant_a",
+			IfNotExists: true,
+		}},
+		Tables: []*doris.TableDef{{
+			Catalog:     "internal",
+			Database:    "tenant_a",
+			Name:        "events",
+			Comment:     `Tbl ${VAR} %{dir}`,
+			IfNotExists: true,
+			Columns: []*doris.ColumnDef{{
+				Name:       "id",
+				Type:       "VARCHAR(64)",
+				Nullable:   false,
+				HasDefault: true,
+				Default:    `def_${VAR}_%{env}`,
+				Comment:    `Col ${VAR} %{kind}`,
+			}},
+			Key:          &doris.KeyClause{Kind: doris.KeyUnique, Columns: []string{"id"}},
+			Distribution: &doris.DistributionClause{Kind: "HASH", Columns: []string{"id"}, Buckets: "4"},
+			Indexes: []*doris.IndexDef{{
+				Name:    "idx_id",
+				Columns: []string{"id"},
+				Using:   "INVERTED",
+				Comment: `Idx ${VAR} %{idx}`,
+			}},
+			Properties: []doris.Property{{
+				Key:   "custom_prop",
+				Value: `raw_$${KEEP}_%%{KEEP}`,
+			}},
+		}},
+		Views: []*doris.ViewDef{{
+			Catalog:  "internal",
+			Database: "tenant_a",
+			Name:     "v_events",
+			AsSQL:    `SELECT '$${KEEP}' AS a, '%%{KEEP}' AS b FROM internal.tenant_a.events`,
+		}},
+	}
+
+	formatted := doris.FormatHCL(in)
+	reparsed, err := doris.ParseHCL(formatted)
+	if err != nil {
+		t.Fatalf("ParseHCL(formatted): %v\nHCL:\n%s", err, formatted)
+	}
+
+	tbl := reparsed.Tables[0]
+	if tbl.Comment != `Tbl ${VAR} %{dir}` {
+		t.Errorf("table comment mismatch: got %q", tbl.Comment)
+	}
+	if tbl.Columns[0].Default != `def_${VAR}_%{env}` {
+		t.Errorf("column default mismatch: got %q", tbl.Columns[0].Default)
+	}
+	if tbl.Columns[0].Comment != `Col ${VAR} %{kind}` {
+		t.Errorf("column comment mismatch: got %q", tbl.Columns[0].Comment)
+	}
+	if tbl.Indexes[0].Comment != `Idx ${VAR} %{idx}` {
+		t.Errorf("index comment mismatch: got %q", tbl.Indexes[0].Comment)
+	}
+	if propVal, ok := tbl.GetProperty("custom_prop"); !ok || propVal != `raw_$${KEEP}_%%{KEEP}` {
+		t.Errorf("expected table property doubled sigils preserved, got ok=%t val=%q", ok, propVal)
+	}
+	if got, want := reparsed.Views[0].AsSQL, `SELECT '$${KEEP}' AS a, '%%{KEEP}' AS b FROM internal.tenant_a.events`; got != want {
+		t.Errorf("expected view as_sql doubled sigils preserved:\n got: %q\nwant: %q", got, want)
 	}
 }

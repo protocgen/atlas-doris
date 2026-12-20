@@ -702,7 +702,7 @@ func parseHCLTableBlock(labels []string, body string) (*TableDef, error) {
 			case "engine":
 				tbl.Engine = unquoteHCLString(it.Value)
 			case "comment":
-				tbl.Comment = unquoteHCLString(it.Value)
+				tbl.Comment = unquoteHCLLiteralString(it.Value)
 			case "order_by":
 				cols, err := parseHCLColumnRefList(it.Value)
 				if err != nil {
@@ -868,9 +868,9 @@ func parseHCLColumnBlock(colName, body string) (*ColumnDef, error) {
 			col.Nullable = b
 		case "default":
 			col.HasDefault = true
-			col.Default = unquoteHCLString(kv.Value)
+			col.Default = unquoteHCLLiteralString(kv.Value)
 		case "comment":
-			col.Comment = unquoteHCLString(kv.Value)
+			col.Comment = unquoteHCLLiteralString(kv.Value)
 		case "agg_type", "aggregate":
 			agg := strings.ToUpper(strings.TrimSpace(unquoteHCLString(kv.Value)))
 			switch agg {
@@ -1176,7 +1176,7 @@ func parseHCLIndexBlock(idxName, body string) (*IndexDef, error) {
 		case "using", "type":
 			idx.Using = strings.ToUpper(strings.TrimSpace(unquoteHCLString(it.Value)))
 		case "comment":
-			idx.Comment = unquoteHCLString(it.Value)
+			idx.Comment = unquoteHCLLiteralString(it.Value)
 		default:
 			return nil, fmt.Errorf("index %q: unsupported attribute %q", idxName, it.Key)
 		}
@@ -1586,15 +1586,30 @@ func quoteHCLLiteralString(s string) string {
 	return q
 }
 
+// unquoteHCLLiteralString unquotes a double-quoted HCL string literal and
+// unescapes HCL template interpolation/directive sequences ($${ and %%{).
+// Pair strictly with quoteHCLLiteralString.
+func unquoteHCLLiteralString(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		val := s[1 : len(s)-1]
+		if unq, err := strconv.Unquote(s); err == nil {
+			val = unq
+		}
+		val = strings.ReplaceAll(val, "$${", "${")
+		val = strings.ReplaceAll(val, "%%{", "%{")
+		return val
+	}
+	return s
+}
+
 func unquoteHCLString(s string) string {
 	s = strings.TrimSpace(s)
 	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		unescaped := strings.ReplaceAll(s, "$${", "${")
-		unescaped = strings.ReplaceAll(unescaped, "%%{", "%{")
-		if unq, err := strconv.Unquote(unescaped); err == nil {
+		if unq, err := strconv.Unquote(s); err == nil {
 			return unq
 		}
-		return unescaped[1 : len(unescaped)-1]
+		return s[1 : len(s)-1]
 	}
 	return s
 }

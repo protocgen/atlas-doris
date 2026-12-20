@@ -310,7 +310,7 @@ func FormatTableHCL(t *TableDef) string {
 		}
 	}
 	if t.Comment != "" {
-		fmt.Fprintf(&b, "  comment = %q\n", t.Comment)
+		fmt.Fprintf(&b, "  comment = %s\n", quoteHCLLiteralString(t.Comment))
 	}
 	if t.Engine != "" {
 		fmt.Fprintf(&b, "  engine = %q\n", t.Engine)
@@ -324,10 +324,10 @@ func FormatTableHCL(t *TableDef) string {
 			fmt.Fprintf(&b, "    agg_type = %q\n", strings.ToUpper(strings.TrimSpace(c.AggType)))
 		}
 		if c.HasDefault {
-			fmt.Fprintf(&b, "    default = %q\n", c.Default)
+			fmt.Fprintf(&b, "    default = %s\n", quoteHCLLiteralString(c.Default))
 		}
 		if c.Comment != "" {
-			fmt.Fprintf(&b, "    comment = %q\n", c.Comment)
+			fmt.Fprintf(&b, "    comment = %s\n", quoteHCLLiteralString(c.Comment))
 		}
 		b.WriteString("  }\n")
 	}
@@ -432,7 +432,7 @@ func FormatTableHCL(t *TableDef) string {
 			b.WriteString("    }\n")
 		}
 		if idx.Comment != "" {
-			fmt.Fprintf(&b, "    comment = %q\n", idx.Comment)
+			fmt.Fprintf(&b, "    comment = %s\n", quoteHCLLiteralString(idx.Comment))
 		}
 		b.WriteString("  }\n")
 	}
@@ -702,7 +702,7 @@ func parseHCLTableBlock(labels []string, body string) (*TableDef, error) {
 			case "engine":
 				tbl.Engine = unquoteHCLString(it.Value)
 			case "comment":
-				tbl.Comment = unquoteHCLString(it.Value)
+				tbl.Comment = unquoteHCLLiteralString(it.Value)
 			case "order_by":
 				cols, err := parseHCLColumnRefList(it.Value)
 				if err != nil {
@@ -868,9 +868,9 @@ func parseHCLColumnBlock(colName, body string) (*ColumnDef, error) {
 			col.Nullable = b
 		case "default":
 			col.HasDefault = true
-			col.Default = unquoteHCLString(kv.Value)
+			col.Default = unquoteHCLLiteralString(kv.Value)
 		case "comment":
-			col.Comment = unquoteHCLString(kv.Value)
+			col.Comment = unquoteHCLLiteralString(kv.Value)
 		case "agg_type", "aggregate":
 			agg := strings.ToUpper(strings.TrimSpace(unquoteHCLString(kv.Value)))
 			switch agg {
@@ -1176,7 +1176,7 @@ func parseHCLIndexBlock(idxName, body string) (*IndexDef, error) {
 		case "using", "type":
 			idx.Using = strings.ToUpper(strings.TrimSpace(unquoteHCLString(it.Value)))
 		case "comment":
-			idx.Comment = unquoteHCLString(it.Value)
+			idx.Comment = unquoteHCLLiteralString(it.Value)
 		default:
 			return nil, fmt.Errorf("index %q: unsupported attribute %q", idxName, it.Key)
 		}
@@ -1576,6 +1576,33 @@ func findMatchingHCLBrace(s string, openIdx int) (int, error) {
 	return -1, fmt.Errorf("unbalanced '{' in Atlas HCL")
 }
 
+// quoteHCLLiteralString quotes s as a double-quoted HCL string literal, escaping
+// HCL template interpolation/directive sequences (${ and %{) so literal text in
+// comments and defaults round-trips without being evaluated as HCL expressions.
+func quoteHCLLiteralString(s string) string {
+	q := strconv.Quote(s)
+	q = strings.ReplaceAll(q, "${", "$${")
+	q = strings.ReplaceAll(q, "%{", "%%{")
+	return q
+}
+
+// unquoteHCLLiteralString unquotes a double-quoted HCL string literal and
+// unescapes HCL template interpolation/directive sequences ($${ and %%{).
+// Pair strictly with quoteHCLLiteralString.
+func unquoteHCLLiteralString(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		val := s[1 : len(s)-1]
+		if unq, err := strconv.Unquote(s); err == nil {
+			val = unq
+		}
+		val = strings.ReplaceAll(val, "$${", "${")
+		val = strings.ReplaceAll(val, "%%{", "%{")
+		return val
+	}
+	return s
+}
+
 func unquoteHCLString(s string) string {
 	s = strings.TrimSpace(s)
 	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
@@ -1732,6 +1759,11 @@ func ExpandEnv(raw string, vars map[string]string) string {
 
 	var b strings.Builder
 	for i := 0; i < len(raw); i++ {
+		if raw[i] == '$' && i+1 < len(raw) && raw[i+1] == '$' && i+2 < len(raw) && raw[i+2] == '{' {
+			b.WriteString("$${")
+			i += 2
+			continue
+		}
 		if raw[i] == '$' && i+1 < len(raw) && raw[i+1] == '{' {
 			end := strings.IndexByte(raw[i+2:], '}')
 			if end >= 0 {

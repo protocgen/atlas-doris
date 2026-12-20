@@ -1909,3 +1909,278 @@ CREATE TABLE internal.db.t (
 		}
 	})
 }
+
+func TestCommentDiffingAndReplay(t *testing.T) {
+	t.Run("doris_table_comment_olap_sentinel_and_transitions", func(t *testing.T) {
+		liveOLAP, err := doris.ParseSchema(`
+CREATE TABLE internal.tenant_a.encounters (
+    id VARCHAR(64) NOT NULL,
+    code VARCHAR(32)
+)
+UNIQUE KEY(id)
+COMMENT "OLAP"
+DISTRIBUTED BY HASH(id) BUCKETS 4;`)
+		if err != nil {
+			t.Fatalf("ParseSchema(liveOLAP): %v", err)
+		}
+		unsetDesired, err := doris.ParseSchema(`
+CREATE TABLE internal.tenant_a.encounters (
+    id VARCHAR(64) NOT NULL,
+    code VARCHAR(32)
+)
+UNIQUE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 4;`)
+		if err != nil {
+			t.Fatalf("ParseSchema(unsetDesired): %v", err)
+		}
+		if stmts, err := doris.Diff(liveOLAP, unsetDesired); err != nil || len(stmts) != 0 {
+			t.Fatalf("expected 0 diff statements for COMMENT \"OLAP\" vs unset, got stmts=%v err=%v", stmts, err)
+		}
+
+		// OLAP -> "Clinical encounters"
+		withComment, err := doris.ParseSchema(`
+CREATE TABLE internal.tenant_a.encounters (
+    id VARCHAR(64) NOT NULL,
+    code VARCHAR(32)
+)
+UNIQUE KEY(id)
+COMMENT "Clinical encounters"
+DISTRIBUTED BY HASH(id) BUCKETS 4;`)
+		if err != nil {
+			t.Fatalf("ParseSchema(withComment): %v", err)
+		}
+		for name, cur := range map[string]*doris.Schema{"from_OLAP": liveOLAP, "from_empty": unsetDesired} {
+			stmts, err := doris.Diff(cur, withComment)
+			if err != nil {
+				t.Fatalf("%s Diff: %v", name, err)
+			}
+			if len(stmts) != 1 || stmts[0].Kind != doris.StmtAlterTableModifyComment {
+				t.Fatalf("%s: expected 1 StmtAlterTableModifyComment, got %+v", name, stmts)
+			}
+			wantSQL := `ALTER TABLE internal.tenant_a.encounters MODIFY COMMENT "Clinical encounters";`
+			if got := stmts[0].SQL(); got != wantSQL {
+				t.Fatalf("%s SQL mismatch:\n got: %s\nwant: %s", name, got, wantSQL)
+			}
+			parsed, err := doris.ParseStatements(gotSQL(stmts))
+			if err != nil {
+				t.Fatalf("%s ParseStatements: %v", name, err)
+			}
+			replayed, err := doris.ReplayStatements(append([]doris.Statement{{Kind: doris.StmtCreateTable, Table: cur.Tables[0].Clone()}}, parsed...))
+			if err != nil {
+				t.Fatalf("%s ReplayStatements: %v", name, err)
+			}
+			if replayed.Tables[0].Comment != "Clinical encounters" {
+				t.Fatalf("%s expected replayed table comment 'Clinical encounters', got %q", name, replayed.Tables[0].Comment)
+			}
+		}
+
+		// "Old" -> ""
+		oldComment := withComment.Clone()
+		oldComment.Tables[0].Comment = "Old"
+		stmts, err := doris.Diff(oldComment, unsetDesired)
+		if err != nil {
+			t.Fatalf("Diff(Old -> empty): %v", err)
+		}
+		if len(stmts) != 1 || stmts[0].Kind != doris.StmtAlterTableModifyComment {
+			t.Fatalf("expected 1 StmtAlterTableModifyComment for clear, got %+v", stmts)
+		}
+		if got, want := stmts[0].SQL(), `ALTER TABLE internal.tenant_a.encounters MODIFY COMMENT "";`; got != want {
+			t.Fatalf("clear SQL mismatch:\n got: %s\nwant: %s", got, want)
+		}
+		parsedClear, err := doris.ParseStatements(gotSQL(stmts))
+		if err != nil {
+			t.Fatalf("ParseStatements(clear): %v", err)
+		}
+		replayedClear, err := doris.ReplayStatements(append([]doris.Statement{{Kind: doris.StmtCreateTable, Table: oldComment.Tables[0].Clone()}}, parsedClear...))
+		if err != nil {
+			t.Fatalf("ReplayStatements(clear): %v", err)
+		}
+		if replayedClear.Tables[0].Comment != "" {
+			t.Fatalf("expected cleared table comment, got %q", replayedClear.Tables[0].Comment)
+		}
+	})
+
+	t.Run("iceberg_table_comment_diff_ignored_and_normalizer_safe", func(t *testing.T) {
+		iceCur, err := doris.ParseSchema(`CREATE TABLE azra_lake.tenant_a.encounters (id VARCHAR(64)) ENGINE=iceberg COMMENT "Old";`)
+		if err != nil {
+			t.Fatalf("ParseSchema(iceCur): %v", err)
+		}
+		iceDes, err := doris.ParseSchema(`CREATE TABLE azra_lake.tenant_a.encounters (id VARCHAR(64)) ENGINE=iceberg COMMENT "New";`)
+		if err != nil {
+			t.Fatalf("ParseSchema(iceDes): %v", err)
+		}
+		if stmts, err := doris.Diff(iceCur, iceDes); err != nil || len(stmts) != 0 {
+			t.Fatalf("expected 0 diff statements for Iceberg table comment change, got stmts=%+v err=%v", stmts, err)
+		}
+
+		raw := `ALTER TABLE azra_lake.tenant_a.encounters MODIFY COMMENT "Tinyint should stay untouched";`
+		if got := doris.NormalizeIcebergCatalogDDL(raw, "azra_lake"); got != raw {
+			t.Fatalf("expected NormalizeIcebergCatalogDDL to preserve MODIFY COMMENT:\n got: %s\nwant: %s", got, raw)
+		}
+	})
+
+	t.Run("doris_column_comment_only_and_combined_with_type_widening", func(t *testing.T) {
+		base, err := doris.ParseSchema(`
+CREATE TABLE internal.tenant_a.patients (
+    id VARCHAR(64) NOT NULL,
+    mrn VARCHAR(64) NOT NULL COMMENT "Old MRN",
+    age INT,
+    note VARCHAR(64) COMMENT "Old note"
+)
+UNIQUE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 4;`)
+		if err != nil {
+			t.Fatalf("ParseSchema(base): %v", err)
+		}
+		desired, err := doris.ParseSchema(`
+CREATE TABLE internal.tenant_a.patients (
+    id VARCHAR(64) NOT NULL COMMENT "Primary key",
+    mrn VARCHAR(64) NOT NULL,
+    age INT COMMENT "Patient age",
+    note VARCHAR(256)
+)
+UNIQUE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 4;`)
+		if err != nil {
+			t.Fatalf("ParseSchema(desired): %v", err)
+		}
+
+		stmts, err := doris.Diff(base, desired)
+		if err != nil {
+			t.Fatalf("Diff: %v", err)
+		}
+		if len(stmts) != 4 {
+			t.Fatalf("expected 4 diff statements, got %d:\n%s", len(stmts), doris.FormatStatements(stmts))
+		}
+
+		// id (key col add comment), mrn (key col clear comment), age (non-key add comment), note (widen + clear comment)
+		want := []struct {
+			kind doris.StatementKind
+			sql  string
+		}{
+			{doris.StmtAlterTableModifyColumnComment, `ALTER TABLE internal.tenant_a.patients MODIFY COLUMN id COMMENT "Primary key";`},
+			{doris.StmtAlterTableModifyColumnComment, `ALTER TABLE internal.tenant_a.patients MODIFY COLUMN mrn COMMENT "";`},
+			{doris.StmtAlterTableModifyColumnComment, `ALTER TABLE internal.tenant_a.patients MODIFY COLUMN age COMMENT "Patient age";`},
+			{doris.StmtAlterTableModifyColumn, `ALTER TABLE internal.tenant_a.patients MODIFY COLUMN note VARCHAR(256) COMMENT "";`},
+		}
+		for i, w := range want {
+			if stmts[i].Kind != w.kind || stmts[i].SQL() != w.sql {
+				t.Errorf("stmt[%d] mismatch:\n got: (%s) %s\nwant: (%s) %s", i, stmts[i].Kind, stmts[i].SQL(), w.kind, w.sql)
+			}
+		}
+
+		// Round-trip ParseStatements + Replay matches desired schema (0 diff)
+		diffSQL := doris.FormatStatements(stmts)
+		parsed, err := doris.ParseStatements(diffSQL)
+		if err != nil {
+			t.Fatalf("ParseStatements(diffSQL): %v\nSQL:\n%s", err, diffSQL)
+		}
+		replayInput := append([]doris.Statement{{Kind: doris.StmtCreateTable, Table: base.Tables[0].Clone()}}, parsed...)
+		replayed, err := doris.ReplayStatements(replayInput)
+		if err != nil {
+			t.Fatalf("ReplayStatements: %v", err)
+		}
+		if rem, err := doris.Diff(replayed, desired); err != nil || len(rem) != 0 {
+			t.Fatalf("expected 0 diff after replay, got err=%v stmts:\n%s", err, doris.FormatStatements(rem))
+		}
+	})
+
+	t.Run("iceberg_column_comment_emits_full_modify_column", func(t *testing.T) {
+		iceBase, err := doris.ParseSchema(`
+CREATE TABLE azra_lake.tenant_a.patients (
+    id VARCHAR(64),
+    mrn VARCHAR(64) COMMENT "Old MRN",
+    note VARCHAR(64) COMMENT "Updated soon"
+) ENGINE=iceberg;`)
+		if err != nil {
+			t.Fatalf("ParseSchema(iceBase): %v", err)
+		}
+		iceDes, err := doris.ParseSchema(`
+CREATE TABLE azra_lake.tenant_a.patients (
+    id VARCHAR(64) COMMENT "Added",
+    mrn VARCHAR(64),
+    note VARCHAR(64) COMMENT "Updated"
+) ENGINE=iceberg;`)
+		if err != nil {
+			t.Fatalf("ParseSchema(iceDes): %v", err)
+		}
+
+		stmts, err := doris.Diff(iceBase, iceDes)
+		if err != nil {
+			t.Fatalf("Diff: %v", err)
+		}
+		wantSQLs := []string{
+			`ALTER TABLE azra_lake.tenant_a.patients MODIFY COLUMN id VARCHAR(64) COMMENT "Added";`,
+			`ALTER TABLE azra_lake.tenant_a.patients MODIFY COLUMN mrn VARCHAR(64) COMMENT "";`,
+			`ALTER TABLE azra_lake.tenant_a.patients MODIFY COLUMN note VARCHAR(64) COMMENT "Updated";`,
+		}
+		if len(stmts) != len(wantSQLs) {
+			t.Fatalf("expected %d statements, got %d:\n%s", len(wantSQLs), len(stmts), doris.FormatStatements(stmts))
+		}
+		for i, want := range wantSQLs {
+			if stmts[i].Kind != doris.StmtAlterTableModifyColumn {
+				t.Errorf("stmt[%d] expected StmtAlterTableModifyColumn for Iceberg, got %s", i, stmts[i].Kind)
+			}
+			if got := stmts[i].SQL(); got != want {
+				t.Errorf("stmt[%d] SQL mismatch:\n got: %s\nwant: %s", i, got, want)
+			}
+		}
+	})
+
+	t.Run("modify_comment_parse_and_sql_errors", func(t *testing.T) {
+		for _, badSQL := range []string{
+			`ALTER TABLE internal.t.p MODIFY COMMENT "ok" EXTRA;`,
+			`ALTER TABLE internal.t.p MODIFY COMMENT "unterminated;`,
+			`ALTER TABLE internal.t.p MODIFY COLUMN c COMMENT "ok" EXTRA;`,
+			`ALTER TABLE internal.t.p MODIFY COLUMN c COMMENT "unterminated;`,
+		} {
+			if _, err := doris.ParseStatements(badSQL); err == nil {
+				t.Errorf("expected parse error for %q", badSQL)
+			}
+		}
+
+		// Statement.SQL() fallback for DropColumnName on StmtAlterTableModifyColumnComment
+		st := doris.Statement{
+			Kind:           doris.StmtAlterTableModifyColumnComment,
+			TargetTable:    "internal.t.p",
+			DropColumnName: "status",
+			Comment:        "Lifecycle state",
+		}
+		if got, want := st.SQL(), `ALTER TABLE internal.t.p MODIFY COLUMN status COMMENT "Lifecycle state";`; got != want {
+			t.Errorf("SQL() mismatch:\n got: %s\nwant: %s", got, want)
+		}
+		stReserved := doris.Statement{
+			Kind:           doris.StmtAlterTableModifyColumnComment,
+			TargetTable:    "internal.t.p",
+			DropColumnName: "system",
+			Comment:        "Coding system",
+		}
+		if got, want := stReserved.SQL(), "ALTER TABLE internal.t.p MODIFY COLUMN `system` COMMENT \"Coding system\";"; got != want {
+			t.Errorf("reserved SQL() mismatch:\n got: %s\nwant: %s", got, want)
+		}
+
+		// ParseStatements -> FormatStatements preserves explicit empty COMMENT "" on full MODIFY COLUMN.
+		rawClear := `ALTER TABLE db.t MODIFY COLUMN note VARCHAR(256) NULL COMMENT "";`
+		parsedClear, err := doris.ParseStatements(rawClear)
+		if err != nil {
+			t.Fatalf("ParseStatements(rawClear): %v", err)
+		}
+		if len(parsedClear) != 1 || parsedClear[0].Kind != doris.StmtAlterTableModifyColumn {
+			t.Fatalf("expected 1 StmtAlterTableModifyColumn, got %+v", parsedClear)
+		}
+		if !parsedClear[0].ClearComment {
+			t.Fatalf("expected ClearComment=true for explicit COMMENT \"\", got %+v", parsedClear[0])
+		}
+		formattedClear := doris.FormatStatements(parsedClear)
+		if !strings.Contains(formattedClear, `COMMENT ""`) {
+			t.Fatalf("expected formatted SQL to preserve COMMENT \"\", got:\n%s", formattedClear)
+		}
+		if got, want := strings.TrimSpace(formattedClear), `ALTER TABLE db.t MODIFY COLUMN note VARCHAR(256) COMMENT "";`; got != want {
+			t.Fatalf("formatted clear SQL mismatch:\n got: %s\nwant: %s", got, want)
+		}
+	})
+}
+
+func gotSQL(stmts []doris.Statement) string {
+	return doris.FormatStatements(stmts)
+}

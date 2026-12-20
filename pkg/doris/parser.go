@@ -178,6 +178,35 @@ func ApplyStatement(s *Schema, st Statement) error {
 		}
 		return nil
 
+	case StmtAlterTableModifyComment:
+		tbl, ok := s.TableByName(st.TargetTable)
+		if !ok {
+			return fmt.Errorf("ALTER TABLE MODIFY COMMENT target %q does not exist", st.TargetTable)
+		}
+		tbl.Comment = st.Comment
+		return nil
+
+	case StmtAlterTableModifyColumnComment:
+		tbl, ok := s.TableByName(st.TargetTable)
+		if !ok {
+			return fmt.Errorf("ALTER TABLE MODIFY COLUMN COMMENT target %q does not exist", st.TargetTable)
+		}
+		if st.Column == nil || st.Column.Name == "" {
+			return fmt.Errorf("ALTER TABLE MODIFY COLUMN COMMENT has nil or empty ColumnDef")
+		}
+		colIdx := -1
+		for i, c := range tbl.Columns {
+			if c.Name == st.Column.Name {
+				colIdx = i
+				break
+			}
+		}
+		if colIdx < 0 {
+			return fmt.Errorf("column %q does not exist on table %q", st.Column.Name, tbl.CanonicalName())
+		}
+		tbl.Columns[colIdx].Comment = st.Comment
+		return nil
+
 	case StmtAlterTableAddIndex:
 		tbl, ok := s.TableByName(st.TargetTable)
 		if !ok {
@@ -1042,16 +1071,53 @@ func parseAlterTable(stmt string) (Statement, error) {
 	}
 
 	if after := consumePhraseCI(afterTbl, "MODIFY", "COLUMN"); after != afterTbl {
-		col, isFirst, afterCol, err := parseColumnDefWithPosition(strings.TrimSpace(after))
+		if colName, remAfterName, cErr := consumeIdent(strings.TrimSpace(after)); cErr == nil && colName != "" && isValidDorisIdentOrVar(colName) {
+			if trimmedRem := strings.TrimSpace(remAfterName); trimmedRem != "" {
+				if afterKw := consumeKeywordCI(trimmedRem, "COMMENT"); afterKw != trimmedRem {
+					val, tail, qErr := consumeQuotedOrToken(afterKw)
+					if qErr != nil {
+						return Statement{}, fmt.Errorf("ALTER TABLE %s MODIFY COLUMN %s COMMENT: %w", targetTable, colName, qErr)
+					}
+					if strings.TrimSpace(tail) != "" {
+						return Statement{}, fmt.Errorf("ALTER TABLE %s MODIFY COLUMN %s COMMENT: unexpected trailing tokens %q", targetTable, colName, strings.TrimSpace(tail))
+					}
+					return Statement{
+						Kind:        StmtAlterTableModifyColumnComment,
+						TargetTable: targetTable,
+						Column:      &ColumnDef{Name: colName, Comment: val},
+						Comment:     val,
+						RawSQL:      stmt,
+					}, nil
+				}
+			}
+		}
+		col, isFirst, afterCol, hasExplicitComment, err := parseColumnDefWithPositionAndCommentFlag(strings.TrimSpace(after))
 		if err != nil {
 			return Statement{}, fmt.Errorf("ALTER TABLE %s MODIFY COLUMN: %w", targetTable, err)
 		}
 		return Statement{
-			Kind:        StmtAlterTableModifyColumn,
+			Kind:         StmtAlterTableModifyColumn,
+			TargetTable:  targetTable,
+			Column:       col,
+			First:        isFirst,
+			AfterColumn:  afterCol,
+			ClearComment: hasExplicitComment && col.Comment == "",
+			RawSQL:       stmt,
+		}, nil
+	}
+
+	if after := consumePhraseCI(afterTbl, "MODIFY", "COMMENT"); after != afterTbl {
+		val, tail, qErr := consumeQuotedOrToken(strings.TrimSpace(after))
+		if qErr != nil {
+			return Statement{}, fmt.Errorf("ALTER TABLE %s MODIFY COMMENT: %w", targetTable, qErr)
+		}
+		if strings.TrimSpace(tail) != "" {
+			return Statement{}, fmt.Errorf("ALTER TABLE %s MODIFY COMMENT: unexpected trailing tokens %q", targetTable, strings.TrimSpace(tail))
+		}
+		return Statement{
+			Kind:        StmtAlterTableModifyComment,
 			TargetTable: targetTable,
-			Column:      col,
-			First:       isFirst,
-			AfterColumn: afterCol,
+			Comment:     val,
 			RawSQL:      stmt,
 		}, nil
 	}
@@ -1277,14 +1343,19 @@ func parseColumnDef(item string) (*ColumnDef, error) {
 }
 
 func parseColumnDefWithPosition(item string) (*ColumnDef, bool, string, error) {
+	col, isFirst, afterColumn, _, err := parseColumnDefWithPositionAndCommentFlag(item)
+	return col, isFirst, afterColumn, err
+}
+
+func parseColumnDefWithPositionAndCommentFlag(item string) (*ColumnDef, bool, string, bool, error) {
 	colName, rest, err := consumeIdent(item)
 	if err != nil || colName == "" || !isValidDorisIdentOrVar(colName) {
-		return nil, false, "", fmt.Errorf("invalid column name in %q", item)
+		return nil, false, "", false, fmt.Errorf("invalid column name in %q", item)
 	}
 
 	sqlType, rest, err := consumeSQLType(rest)
 	if err != nil || sqlType == "" {
-		return nil, false, "", fmt.Errorf("column %s: invalid SQL type in %q: %v", colName, item, err)
+		return nil, false, "", false, fmt.Errorf("column %s: invalid SQL type in %q: %v", colName, item, err)
 	}
 
 	col := &ColumnDef{
@@ -1294,6 +1365,7 @@ func parseColumnDefWithPosition(item string) (*ColumnDef, bool, string, error) {
 	}
 	var isFirst bool
 	var afterColumn string
+	hasExplicitComment := false
 
 	rest = strings.TrimSpace(rest)
 	for rest != "" {
@@ -1310,7 +1382,7 @@ func parseColumnDefWithPosition(item string) (*ColumnDef, bool, string, error) {
 		if after := consumeKeywordCI(rest, "DEFAULT"); after != rest {
 			val, rem, err := consumeQuotedOrToken(after)
 			if err != nil {
-				return nil, false, "", fmt.Errorf("column %s DEFAULT: %w", colName, err)
+				return nil, false, "", false, fmt.Errorf("column %s DEFAULT: %w", colName, err)
 			}
 			col.HasDefault = true
 			col.Default = val
@@ -1320,8 +1392,9 @@ func parseColumnDefWithPosition(item string) (*ColumnDef, bool, string, error) {
 		if after := consumeKeywordCI(rest, "COMMENT"); after != rest {
 			val, rem, err := consumeQuotedOrToken(after)
 			if err != nil {
-				return nil, false, "", fmt.Errorf("column %s COMMENT: %w", colName, err)
+				return nil, false, "", false, fmt.Errorf("column %s COMMENT: %w", colName, err)
 			}
+			hasExplicitComment = true
 			col.Comment = val
 			rest = strings.TrimSpace(rem)
 			continue
@@ -1338,7 +1411,7 @@ func parseColumnDefWithPosition(item string) (*ColumnDef, bool, string, error) {
 		if after := consumeKeywordCI(rest, "AFTER"); after != rest {
 			refCol, rem, err := consumeIdent(after)
 			if err != nil || refCol == "" {
-				return nil, false, "", fmt.Errorf("column %s AFTER: invalid column name in %q", colName, after)
+				return nil, false, "", false, fmt.Errorf("column %s AFTER: invalid column name in %q", colName, after)
 			}
 			afterColumn = refCol
 			rest = strings.TrimSpace(rem)
@@ -1352,10 +1425,10 @@ func parseColumnDefWithPosition(item string) (*ColumnDef, bool, string, error) {
 			rest = strings.TrimSpace(rem)
 			continue
 		}
-		return nil, false, "", fmt.Errorf("column %s: unexpected token %q in %q", colName, tok, item)
+		return nil, false, "", false, fmt.Errorf("column %s: unexpected token %q in %q", colName, tok, item)
 	}
 
-	return col, isFirst, afterColumn, nil
+	return col, isFirst, afterColumn, hasExplicitComment, nil
 }
 
 func parseCreateTableTail(tbl *TableDef, tail string) error {

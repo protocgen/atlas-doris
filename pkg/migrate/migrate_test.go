@@ -3072,3 +3072,33 @@ func TestExecutor_ResumedDuplicateAddColumnAndCheckpointGrace(t *testing.T) {
 		}
 	})
 }
+
+func TestExecutor_ModifyCommentRunsSynchronously(t *testing.T) {
+	ctx := context.Background()
+	mfs := buildTestMigrationFS(t, map[string]string{
+		"20261220000000_init.sql": `CREATE TABLE internal.tenant_a.patients (id VARCHAR(64) NOT NULL, mrn VARCHAR(64) NOT NULL) UNIQUE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 4;` + "\n",
+		"20261220000001_comments.sql": strings.Join([]string{
+			`ALTER TABLE internal.tenant_a.patients MODIFY COMMENT "Clinical patients";`,
+			`ALTER TABLE internal.tenant_a.patients MODIFY COLUMN mrn COMMENT "Medical record number";`,
+		}, "\n") + "\n",
+	})
+
+	q := &mockQuerier{}
+	exec := migrate.NewExecutorWithQuerier(q, "internal.tenant_a")
+	res, err := exec.Apply(ctx, migrate.ApplyOptions{FS: mfs})
+	if err != nil {
+		t.Fatalf("Apply(comments) failed: %v", err)
+	}
+	if len(res.ExecutedSQL) != 3 {
+		t.Fatalf("expected 3 executed statements (init + 2 comment alters), got %d: %v", len(res.ExecutedSQL), res.ExecutedSQL)
+	}
+	alterPolls := 0
+	for _, sqlQ := range q.queryLog {
+		if strings.HasPrefix(sqlQ, "SHOW ALTER TABLE COLUMN") {
+			alterPolls++
+		}
+	}
+	if alterPolls != 0 {
+		t.Fatalf("expected 0 SHOW ALTER TABLE COLUMN poll queries for synchronous MODIFY COMMENT, got %d (%v)", alterPolls, q.queryLog)
+	}
+}

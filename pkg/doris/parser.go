@@ -178,6 +178,35 @@ func ApplyStatement(s *Schema, st Statement) error {
 		}
 		return nil
 
+	case StmtAlterTableModifyComment:
+		tbl, ok := s.TableByName(st.TargetTable)
+		if !ok {
+			return fmt.Errorf("ALTER TABLE MODIFY COMMENT target %q does not exist", st.TargetTable)
+		}
+		tbl.Comment = st.Comment
+		return nil
+
+	case StmtAlterTableModifyColumnComment:
+		tbl, ok := s.TableByName(st.TargetTable)
+		if !ok {
+			return fmt.Errorf("ALTER TABLE MODIFY COLUMN COMMENT target %q does not exist", st.TargetTable)
+		}
+		if st.Column == nil || st.Column.Name == "" {
+			return fmt.Errorf("ALTER TABLE MODIFY COLUMN COMMENT has nil or empty ColumnDef")
+		}
+		colIdx := -1
+		for i, c := range tbl.Columns {
+			if c.Name == st.Column.Name {
+				colIdx = i
+				break
+			}
+		}
+		if colIdx < 0 {
+			return fmt.Errorf("column %q does not exist on table %q", st.Column.Name, tbl.CanonicalName())
+		}
+		tbl.Columns[colIdx].Comment = st.Comment
+		return nil
+
 	case StmtAlterTableAddIndex:
 		tbl, ok := s.TableByName(st.TargetTable)
 		if !ok {
@@ -1042,6 +1071,26 @@ func parseAlterTable(stmt string) (Statement, error) {
 	}
 
 	if after := consumePhraseCI(afterTbl, "MODIFY", "COLUMN"); after != afterTbl {
+		if colName, remAfterName, cErr := consumeIdent(strings.TrimSpace(after)); cErr == nil && colName != "" && isValidDorisIdentOrVar(colName) {
+			if trimmedRem := strings.TrimSpace(remAfterName); trimmedRem != "" {
+				if afterKw := consumeKeywordCI(trimmedRem, "COMMENT"); afterKw != trimmedRem {
+					val, tail, qErr := consumeQuotedOrToken(afterKw)
+					if qErr != nil {
+						return Statement{}, fmt.Errorf("ALTER TABLE %s MODIFY COLUMN %s COMMENT: %w", targetTable, colName, qErr)
+					}
+					if strings.TrimSpace(tail) != "" {
+						return Statement{}, fmt.Errorf("ALTER TABLE %s MODIFY COLUMN %s COMMENT: unexpected trailing tokens %q", targetTable, colName, strings.TrimSpace(tail))
+					}
+					return Statement{
+						Kind:        StmtAlterTableModifyColumnComment,
+						TargetTable: targetTable,
+						Column:      &ColumnDef{Name: colName, Comment: val},
+						Comment:     val,
+						RawSQL:      stmt,
+					}, nil
+				}
+			}
+		}
 		col, isFirst, afterCol, err := parseColumnDefWithPosition(strings.TrimSpace(after))
 		if err != nil {
 			return Statement{}, fmt.Errorf("ALTER TABLE %s MODIFY COLUMN: %w", targetTable, err)
@@ -1052,6 +1101,22 @@ func parseAlterTable(stmt string) (Statement, error) {
 			Column:      col,
 			First:       isFirst,
 			AfterColumn: afterCol,
+			RawSQL:      stmt,
+		}, nil
+	}
+
+	if after := consumePhraseCI(afterTbl, "MODIFY", "COMMENT"); after != afterTbl {
+		val, tail, qErr := consumeQuotedOrToken(strings.TrimSpace(after))
+		if qErr != nil {
+			return Statement{}, fmt.Errorf("ALTER TABLE %s MODIFY COMMENT: %w", targetTable, qErr)
+		}
+		if strings.TrimSpace(tail) != "" {
+			return Statement{}, fmt.Errorf("ALTER TABLE %s MODIFY COMMENT: unexpected trailing tokens %q", targetTable, strings.TrimSpace(tail))
+		}
+		return Statement{
+			Kind:        StmtAlterTableModifyComment,
+			TargetTable: targetTable,
+			Comment:     val,
 			RawSQL:      stmt,
 		}, nil
 	}

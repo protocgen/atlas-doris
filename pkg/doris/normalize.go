@@ -1321,7 +1321,7 @@ func rewriteIcebergAlterClause(clause string) (string, bool) {
 				if !ok || p >= len(clause) {
 					return clause, false
 				}
-			case "INDEX", "KEY", "PARTITION", "CONSTRAINT", "PRIMARY", "UNIQUE", "FOREIGN":
+			case "INDEX", "KEY", "PARTITION", "CONSTRAINT", "PRIMARY", "UNIQUE", "FOREIGN", "COMMENT":
 				return clause, false
 			}
 		}

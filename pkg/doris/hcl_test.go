@@ -910,4 +910,117 @@ CREATE WORKLOAD POLICY IF NOT EXISTS wp1;
 	} else if !strings.Contains(doris.FormatSchema(sEsc), "`system` VARCHAR(32)") {
 		t.Errorf("expected backtick-quoted reserved column `system` in FormatSchema:\n%s", doris.FormatSchema(sEsc))
 	}
+
+	// ApplyStatement error branches for StmtAlterTableModifyComment / StmtAlterTableModifyColumnComment
+	for _, errStmt := range []doris.Statement{
+		{Kind: doris.StmtAlterTableModifyComment, TargetTable: "tenant_d.missing", Comment: "x"},
+		{Kind: doris.StmtAlterTableModifyColumnComment, TargetTable: "tenant_d.missing", Column: &doris.ColumnDef{Name: "a"}, Comment: "x"},
+		{Kind: doris.StmtAlterTableModifyColumnComment, TargetTable: "tenant_d.tbl", Column: nil, Comment: "x"},
+		{Kind: doris.StmtAlterTableModifyColumnComment, TargetTable: "tenant_d.tbl", Column: &doris.ColumnDef{Name: ""}, Comment: "x"},
+		{Kind: doris.StmtAlterTableModifyColumnComment, TargetTable: "tenant_d.tbl", Column: &doris.ColumnDef{Name: "nonexistent"}, Comment: "x"},
+	} {
+		if err := doris.ApplyStatement(replayed, errStmt); err == nil {
+			t.Errorf("expected error from ApplyStatement(%+v)", errStmt)
+		}
+	}
+}
+
+func TestHCLTemplateEscapeRoundTripWithExpandEnv(t *testing.T) {
+	rawHCL := `
+schema "tenant_${TENANT_SLUG}" {
+  catalog = "internal"
+}
+
+table "encounters" {
+  schema  = "schema.tenant_${TENANT_SLUG}"
+  comment = "Path $${TENANT_SLUG} %%{dir} — \"quoted\""
+  column "id" {
+    type    = varchar(64)
+    null    = false
+    default = "tpl_$${TENANT_SLUG}_%%{env}"
+    comment = "ID $${TENANT_SLUG} %%{kind}"
+  }
+  unique_key {
+    columns = [column.id]
+  }
+  distributed_by_hash {
+    columns = [column.id]
+    buckets = "${TENANT_BUCKETS}"
+  }
+  index "idx_id" {
+    columns = [column.id]
+    using   = "INVERTED"
+    comment = "Index $${TENANT_SLUG} %%{dir}"
+  }
+}
+`
+	expanded := doris.ExpandEnv(rawHCL, map[string]string{
+		"TENANT_SLUG": "acme",
+	})
+	if !strings.Contains(expanded, `schema  = "schema.tenant_acme"`) {
+		t.Fatalf("expected schema template variable expanded to tenant_acme:\n%s", expanded)
+	}
+	if !strings.Contains(expanded, `comment = "Path $${TENANT_SLUG} %%{dir} — \"quoted\""`) {
+		t.Fatalf("expected escaped $${TENANT_SLUG} preserved by ExpandEnv:\n%s", expanded)
+	}
+	if !strings.Contains(expanded, `buckets = "${TENANT_BUCKETS}"`) {
+		t.Fatalf("expected unset ${TENANT_BUCKETS} preserved by ExpandEnv:\n%s", expanded)
+	}
+
+	parsed, err := doris.ParseHCL(expanded)
+	if err != nil {
+		t.Fatalf("ParseHCL(expanded): %v", err)
+	}
+	tbl := parsed.Tables[0]
+	if tbl.Database != "tenant_acme" {
+		t.Errorf("expected Database=tenant_acme, got %q", tbl.Database)
+	}
+	if got, want := tbl.Comment, `Path ${TENANT_SLUG} %{dir} — "quoted"`; got != want {
+		t.Errorf("table comment mismatch:\n got: %q\nwant: %q", got, want)
+	}
+	if got, want := tbl.Columns[0].Default, `tpl_${TENANT_SLUG}_%{env}`; got != want {
+		t.Errorf("column default mismatch:\n got: %q\nwant: %q", got, want)
+	}
+	if got, want := tbl.Columns[0].Comment, `ID ${TENANT_SLUG} %{kind}`; got != want {
+		t.Errorf("column comment mismatch:\n got: %q\nwant: %q", got, want)
+	}
+	if got, want := tbl.Indexes[0].Comment, `Index ${TENANT_SLUG} %{dir}`; got != want {
+		t.Errorf("index comment mismatch:\n got: %q\nwant: %q", got, want)
+	}
+	if tbl.Distribution.Buckets != "${TENANT_BUCKETS}" {
+		t.Errorf("expected buckets=${TENANT_BUCKETS}, got %q", tbl.Distribution.Buckets)
+	}
+
+	// FormatHCL -> ParseHCL round-trip preserves literal template sequences and keeps live schema/buckets vars
+	formatted := doris.FormatHCL(parsed)
+	if !strings.Contains(formatted, `comment = "Path $${TENANT_SLUG} %%{dir} — \"quoted\""`) {
+		t.Errorf("expected FormatHCL to escape table comment:\n%s", formatted)
+	}
+	if !strings.Contains(formatted, `default = "tpl_$${TENANT_SLUG}_%%{env}"`) {
+		t.Errorf("expected FormatHCL to escape column default:\n%s", formatted)
+	}
+	if !strings.Contains(formatted, `buckets = "${TENANT_BUCKETS}"`) {
+		t.Errorf("expected FormatHCL NOT to escape buckets template var:\n%s", formatted)
+	}
+	reparsed, err := doris.ParseHCL(formatted)
+	if err != nil {
+		t.Fatalf("ParseHCL(formatted): %v", err)
+	}
+	if reparsed.Tables[0].Comment != tbl.Comment ||
+		reparsed.Tables[0].Columns[0].Default != tbl.Columns[0].Default ||
+		reparsed.Tables[0].Columns[0].Comment != tbl.Columns[0].Comment ||
+		reparsed.Tables[0].Indexes[0].Comment != tbl.Indexes[0].Comment ||
+		reparsed.Tables[0].Distribution.Buckets != "${TENANT_BUCKETS}" {
+		t.Fatalf("HCL round-trip mismatch:\n got: %+v\nwant: %+v", reparsed.Tables[0], tbl)
+	}
+
+	// Unexpanded schema var stays live in FormatHCL too
+	rawUnexpanded, err := doris.ParseHCL(rawHCL)
+	if err != nil {
+		t.Fatalf("ParseHCL(rawHCL): %v", err)
+	}
+	fmtUnexpanded := doris.FormatHCL(rawUnexpanded)
+	if !strings.Contains(fmtUnexpanded, `schema = "schema.tenant_${TENANT_SLUG}"`) {
+		t.Errorf("expected FormatHCL NOT to escape schema template var:\n%s", fmtUnexpanded)
+	}
 }

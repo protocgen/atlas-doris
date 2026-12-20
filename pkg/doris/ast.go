@@ -149,6 +149,23 @@ func (c *ColumnDef) Equal(other *ColumnDef) bool {
 		c.Comment == other.Comment
 }
 
+// EqualExceptComment reports whether two ColumnDef values have identical definition
+// attributes other than Comment.
+func (c *ColumnDef) EqualExceptComment(other *ColumnDef) bool {
+	if c == nil && other == nil {
+		return true
+	}
+	if c == nil || other == nil {
+		return false
+	}
+	return c.Name == other.Name &&
+		TypesSemanticallyEqual(c.Type, other.Type) &&
+		c.AggType == other.AggType &&
+		c.Nullable == other.Nullable &&
+		c.HasDefault == other.HasDefault &&
+		c.Default == other.Default
+}
+
 // RollupDef describes a Doris rollup index definition on a table.
 type RollupDef struct {
 	Name    string
@@ -836,22 +853,24 @@ func normalizeLookupKeyPart(part string) string {
 type StatementKind string
 
 const (
-	StmtCreateDatabase          StatementKind = "CREATE_DATABASE"
-	StmtCreateTable             StatementKind = "CREATE_TABLE"
-	StmtDropTable               StatementKind = "DROP_TABLE"
-	StmtAlterTableAddColumn     StatementKind = "ALTER_TABLE_ADD_COLUMN"
-	StmtAlterTableDropColumn    StatementKind = "ALTER_TABLE_DROP_COLUMN"
-	StmtAlterTableModifyColumn  StatementKind = "ALTER_TABLE_MODIFY_COLUMN"
-	StmtAlterTableAddIndex      StatementKind = "ALTER_TABLE_ADD_INDEX"
-	StmtAlterTableDropIndex     StatementKind = "ALTER_TABLE_DROP_INDEX"
-	StmtBuildIndex              StatementKind = "BUILD_INDEX"
-	StmtAlterTableSetProperties StatementKind = "ALTER_TABLE_SET_PROPERTIES"
-	StmtCreateOrReplaceView     StatementKind = "CREATE_OR_REPLACE_VIEW"
-	StmtDropView                StatementKind = "DROP_VIEW"
-	StmtCreateMaterializedView  StatementKind = "CREATE_MATERIALIZED_VIEW"
-	StmtAlterMaterializedView   StatementKind = "ALTER_MATERIALIZED_VIEW"
-	StmtDropMaterializedView    StatementKind = "DROP_MATERIALIZED_VIEW"
-	StmtPlatformObject          StatementKind = "PLATFORM_OBJECT"
+	StmtCreateDatabase                StatementKind = "CREATE_DATABASE"
+	StmtCreateTable                   StatementKind = "CREATE_TABLE"
+	StmtDropTable                     StatementKind = "DROP_TABLE"
+	StmtAlterTableAddColumn           StatementKind = "ALTER_TABLE_ADD_COLUMN"
+	StmtAlterTableDropColumn          StatementKind = "ALTER_TABLE_DROP_COLUMN"
+	StmtAlterTableModifyColumn        StatementKind = "ALTER_TABLE_MODIFY_COLUMN"
+	StmtAlterTableModifyComment       StatementKind = "ALTER_TABLE_MODIFY_COMMENT"
+	StmtAlterTableModifyColumnComment StatementKind = "ALTER_TABLE_MODIFY_COLUMN_COMMENT"
+	StmtAlterTableAddIndex            StatementKind = "ALTER_TABLE_ADD_INDEX"
+	StmtAlterTableDropIndex           StatementKind = "ALTER_TABLE_DROP_INDEX"
+	StmtBuildIndex                    StatementKind = "BUILD_INDEX"
+	StmtAlterTableSetProperties       StatementKind = "ALTER_TABLE_SET_PROPERTIES"
+	StmtCreateOrReplaceView           StatementKind = "CREATE_OR_REPLACE_VIEW"
+	StmtDropView                      StatementKind = "DROP_VIEW"
+	StmtCreateMaterializedView        StatementKind = "CREATE_MATERIALIZED_VIEW"
+	StmtAlterMaterializedView         StatementKind = "ALTER_MATERIALIZED_VIEW"
+	StmtDropMaterializedView          StatementKind = "DROP_MATERIALIZED_VIEW"
+	StmtPlatformObject                StatementKind = "PLATFORM_OBJECT"
 )
 
 // Statement represents a single parsed or diff-generated DDL statement.
@@ -872,6 +891,8 @@ type Statement struct {
 	Indexes       []*IndexDef
 	DropIndexName string
 	Properties    []Property
+	Comment       string
+	ClearComment  bool
 	View          *ViewDef
 	Platform      *PlatformObject
 	RawSQL        string
@@ -928,7 +949,21 @@ func (st Statement) SQL() string {
 			} else if st.AfterColumn != "" {
 				posClause = " AFTER " + FormatIdent(st.AfterColumn)
 			}
-			return fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s%s;", st.TargetTable, FormatColumnDef(st.Column), posClause)
+			colDef := FormatColumnDef(st.Column)
+			if st.ClearComment && st.Column.Comment == "" {
+				colDef += ` COMMENT ""`
+			}
+			return fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s%s;", st.TargetTable, colDef, posClause)
+		}
+	case StmtAlterTableModifyComment:
+		return fmt.Sprintf("ALTER TABLE %s MODIFY COMMENT %q;", st.TargetTable, st.Comment)
+	case StmtAlterTableModifyColumnComment:
+		colName := st.DropColumnName
+		if st.Column != nil && st.Column.Name != "" {
+			colName = st.Column.Name
+		}
+		if colName != "" {
+			return fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s COMMENT %q;", st.TargetTable, FormatIdent(colName), st.Comment)
 		}
 	case StmtAlterTableAddIndex:
 		// A nil entry can't be rendered; fall back to RawSQL as a nil Index always has.

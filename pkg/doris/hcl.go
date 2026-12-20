@@ -310,7 +310,7 @@ func FormatTableHCL(t *TableDef) string {
 		}
 	}
 	if t.Comment != "" {
-		fmt.Fprintf(&b, "  comment = %q\n", t.Comment)
+		fmt.Fprintf(&b, "  comment = %s\n", quoteHCLLiteralString(t.Comment))
 	}
 	if t.Engine != "" {
 		fmt.Fprintf(&b, "  engine = %q\n", t.Engine)
@@ -324,10 +324,10 @@ func FormatTableHCL(t *TableDef) string {
 			fmt.Fprintf(&b, "    agg_type = %q\n", strings.ToUpper(strings.TrimSpace(c.AggType)))
 		}
 		if c.HasDefault {
-			fmt.Fprintf(&b, "    default = %q\n", c.Default)
+			fmt.Fprintf(&b, "    default = %s\n", quoteHCLLiteralString(c.Default))
 		}
 		if c.Comment != "" {
-			fmt.Fprintf(&b, "    comment = %q\n", c.Comment)
+			fmt.Fprintf(&b, "    comment = %s\n", quoteHCLLiteralString(c.Comment))
 		}
 		b.WriteString("  }\n")
 	}
@@ -432,7 +432,7 @@ func FormatTableHCL(t *TableDef) string {
 			b.WriteString("    }\n")
 		}
 		if idx.Comment != "" {
-			fmt.Fprintf(&b, "    comment = %q\n", idx.Comment)
+			fmt.Fprintf(&b, "    comment = %s\n", quoteHCLLiteralString(idx.Comment))
 		}
 		b.WriteString("  }\n")
 	}
@@ -1576,13 +1576,25 @@ func findMatchingHCLBrace(s string, openIdx int) (int, error) {
 	return -1, fmt.Errorf("unbalanced '{' in Atlas HCL")
 }
 
+// quoteHCLLiteralString quotes s as a double-quoted HCL string literal, escaping
+// HCL template interpolation/directive sequences (${ and %{) so literal text in
+// comments and defaults round-trips without being evaluated as HCL expressions.
+func quoteHCLLiteralString(s string) string {
+	q := strconv.Quote(s)
+	q = strings.ReplaceAll(q, "${", "$${")
+	q = strings.ReplaceAll(q, "%{", "%%{")
+	return q
+}
+
 func unquoteHCLString(s string) string {
 	s = strings.TrimSpace(s)
 	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		if unq, err := strconv.Unquote(s); err == nil {
+		unescaped := strings.ReplaceAll(s, "$${", "${")
+		unescaped = strings.ReplaceAll(unescaped, "%%{", "%{")
+		if unq, err := strconv.Unquote(unescaped); err == nil {
 			return unq
 		}
-		return s[1 : len(s)-1]
+		return unescaped[1 : len(unescaped)-1]
 	}
 	return s
 }
@@ -1732,6 +1744,11 @@ func ExpandEnv(raw string, vars map[string]string) string {
 
 	var b strings.Builder
 	for i := 0; i < len(raw); i++ {
+		if raw[i] == '$' && i+1 < len(raw) && raw[i+1] == '$' && i+2 < len(raw) && raw[i+2] == '{' {
+			b.WriteString("$${")
+			i += 2
+			continue
+		}
 		if raw[i] == '$' && i+1 < len(raw) && raw[i+1] == '{' {
 			end := strings.IndexByte(raw[i+2:], '}')
 			if end >= 0 {

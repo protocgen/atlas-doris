@@ -220,11 +220,21 @@ func diffTable(current, desired *TableDef, opts DiffOptions) []Statement {
 			}
 		}
 		if !cc.Equal(targetCol) {
-			stmts = append(stmts, Statement{
-				Kind:        StmtAlterTableModifyColumn,
-				TargetTable: targetName,
-				Column:      targetCol,
-			})
+			if !isIceberg && cc.EqualExceptComment(targetCol) {
+				stmts = append(stmts, Statement{
+					Kind:        StmtAlterTableModifyColumnComment,
+					TargetTable: targetName,
+					Column:      &ColumnDef{Name: targetCol.Name, Comment: targetCol.Comment},
+					Comment:     targetCol.Comment,
+				})
+			} else {
+				stmts = append(stmts, Statement{
+					Kind:         StmtAlterTableModifyColumn,
+					TargetTable:  targetName,
+					Column:       targetCol,
+					ClearComment: cc.Comment != "" && targetCol.Comment == "",
+				})
+			}
 		}
 	}
 
@@ -276,7 +286,28 @@ func diffTable(current, desired *TableDef, opts DiffOptions) []Statement {
 		})
 	}
 
+	// 5. Table comment (Doris internal OLAP tables only; Iceberg comments are not altered here).
+	if desired.IsDorisInternalTable() && effectiveDorisTableComment(current) != effectiveDorisTableComment(desired) {
+		stmts = append(stmts, Statement{
+			Kind:        StmtAlterTableModifyComment,
+			TargetTable: targetName,
+			Comment:     effectiveDorisTableComment(desired),
+		})
+	}
+
 	return stmts
+}
+
+// effectiveDorisTableComment treats live Doris SHOW CREATE TABLE's default sentinel
+// COMMENT "OLAP" on internal tables as equivalent to an unset table comment.
+func effectiveDorisTableComment(t *TableDef) string {
+	if t == nil {
+		return ""
+	}
+	if t.IsDorisInternalTable() && t.Comment == "OLAP" {
+		return ""
+	}
+	return t.Comment
 }
 
 func insertAfterCol(cols []string, afterName, newName string) []string {

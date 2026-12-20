@@ -36,11 +36,12 @@ func (k *KeyClause) Clone() *KeyClause {
 	}
 }
 
-// PartitionClause represents a PARTITION BY LIST / RANGE / expression clause.
+// PartitionClause represents a PARTITION BY or AUTO PARTITION BY LIST / RANGE / expression clause.
 type PartitionClause struct {
+	Auto          bool     // True for AUTO PARTITION BY RANGE(...) / LIST(...)
 	Kind          string   // "LIST", "RANGE", or "EXPR"
 	Columns       []string // Columns for LIST / RANGE
-	RawExpr       string   // Raw expression inside (...) for EXPR (e.g. "tenant_id, day(ingested_at)")
+	RawExpr       string   // Raw expression inside (...) for EXPR or function-based LIST / RANGE (e.g. "date_trunc(event_date, 'month')")
 	PartitionsRaw string   // Optional partition body e.g. "()"
 }
 
@@ -50,6 +51,7 @@ func (p *PartitionClause) Clone() *PartitionClause {
 		return nil
 	}
 	return &PartitionClause{
+		Auto:          p.Auto,
 		Kind:          p.Kind,
 		Columns:       append([]string(nil), p.Columns...),
 		RawExpr:       p.RawExpr,
@@ -65,7 +67,8 @@ func (p *PartitionClause) Equal(other *PartitionClause) bool {
 	if p == nil || other == nil {
 		return false
 	}
-	return p.Kind == other.Kind &&
+	return p.Auto == other.Auto &&
+		p.Kind == other.Kind &&
 		stringSlicesEqual(p.Columns, other.Columns) &&
 		p.RawExpr == other.RawExpr &&
 		p.PartitionsRaw == other.PartitionsRaw

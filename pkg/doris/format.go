@@ -379,12 +379,19 @@ func FormatCreateTable(t *TableDef) string {
 
 	if t.Partition != nil {
 		b.WriteByte('\n')
+		if t.Partition.Auto {
+			b.WriteString("AUTO ")
+		}
 		switch strings.ToUpper(t.Partition.Kind) {
 		case "LIST", "RANGE":
 			b.WriteString("PARTITION BY ")
 			b.WriteString(strings.ToUpper(t.Partition.Kind))
 			b.WriteString(" (")
-			b.WriteString(FormatIdentList(t.Partition.Columns))
+			if expr := strings.TrimSpace(t.Partition.RawExpr); expr != "" {
+				b.WriteString(expr)
+			} else {
+				b.WriteString(FormatIdentList(t.Partition.Columns))
+			}
 			b.WriteByte(')')
 			raw := strings.TrimSpace(t.Partition.PartitionsRaw)
 			if raw == "" {

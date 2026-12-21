@@ -334,7 +334,7 @@ func lintAndReplayAtlasDir(dir migrate.Dir, desired *doris.Schema, opts doris.Li
 				}
 			}
 			if st.Kind == doris.StmtAlterTableAddColumn && st.Column != nil {
-				if !st.Column.Nullable && !doris.IsNonScalarColumnType(st.Column.Type) && (!st.Column.HasDefault || strings.TrimSpace(st.Column.Default) == "") {
+				if !st.Column.Nullable && !doris.IsNonScalarColumnType(st.Column.Type) && !doris.HasValidExplicitDefault(st.Column) {
 					violations = append(violations, doris.Violation{
 						Rule:       doris.DORIS005_NON_NULL_SCALAR_DEFAULT,
 						TableName:  st.TargetTable,

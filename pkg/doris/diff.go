@@ -524,7 +524,8 @@ func normalizeIndexProperties(props []Property) map[string]string {
 
 func isMutableTableProperty(key string) bool {
 	switch key {
-	case "file_cache_ttl_seconds",
+	case "colocate_with",
+		"file_cache_ttl_seconds",
 		"group_commit_interval_ms",
 		"bloom_filter_columns",
 		"compression_codec",

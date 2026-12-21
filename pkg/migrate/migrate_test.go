@@ -3176,3 +3176,71 @@ func TestDORIS005_EmptyStringDefaultInMigrations(t *testing.T) {
 		}
 	})
 }
+
+func TestValidate_AllowAlterTableColocateWith(t *testing.T) {
+	dir := t.TempDir()
+	baseline := `CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.imaging_studies (
+    study_uid VARCHAR(128) NOT NULL,
+    patient_id VARCHAR(64) NOT NULL DEFAULT ""
+)
+UNIQUE KEY(study_uid)
+DISTRIBUTED BY HASH(study_uid) BUCKETS 4
+PROPERTIES (
+    "enable_unique_key_merge_on_write" = "true"
+);
+`
+	colocate := `ALTER TABLE internal.tenant_${TENANT_SLUG}.imaging_studies SET ("colocate_with" = "azra_study_group");
+`
+	detach := `ALTER TABLE internal.tenant_${TENANT_SLUG}.imaging_studies SET ("colocate_with" = "");
+`
+	for name, content := range map[string]string{
+		"00000000000000_baseline.sql":        baseline,
+		"20261218020000_colocate.sql":        colocate,
+		"20261218030000_detach_colocate.sql": detach,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	if err := migrate.HashDir(dir); err != nil {
+		t.Fatalf("HashDir: %v", err)
+	}
+	if err := migrate.ValidateDir(dir, doris.LintOptions{}); err != nil {
+		t.Fatalf("ValidateDir failed: %v", err)
+	}
+
+	replayed, _, err := migrate.ReplayDir(dir)
+	if err != nil {
+		t.Fatalf("ReplayDir failed: %v", err)
+	}
+	if len(replayed.Tables) != 1 {
+		t.Fatalf("expected 1 table, got %d", len(replayed.Tables))
+	}
+	if got := replayed.Tables[0].ColocateGroup(); got != "" {
+		t.Fatalf("expected final colocate_with=%q, got %q", "", got)
+	}
+
+	// Verify intermediate colocate state before detach
+	assignDir := t.TempDir()
+	for name, content := range map[string]string{
+		"00000000000000_baseline.sql": baseline,
+		"20261218020000_colocate.sql": colocate,
+	} {
+		if err := os.WriteFile(filepath.Join(assignDir, name), []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	if err := migrate.HashDir(assignDir); err != nil {
+		t.Fatalf("HashDir assignDir: %v", err)
+	}
+	if err := migrate.ValidateDir(assignDir, doris.LintOptions{}); err != nil {
+		t.Fatalf("ValidateDir assignDir failed: %v", err)
+	}
+	assigned, _, err := migrate.ReplayDir(assignDir)
+	if err != nil {
+		t.Fatalf("ReplayDir assignDir failed: %v", err)
+	}
+	if got := assigned.Tables[0].ColocateGroup(); got != "azra_study_group" {
+		t.Fatalf("expected assigned colocate_with=%q, got %q", "azra_study_group", got)
+	}
+}

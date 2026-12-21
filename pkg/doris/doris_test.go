@@ -267,6 +267,43 @@ PROPERTIES (
 		if got := replayed.Tables[0].ColocateGroup(); got != "other_group" {
 			t.Fatalf("expected replayed colocate_with=%q, got %q", "other_group", got)
 		}
+
+		// Omitting colocate_with from desired schema when current has a group emits a detach statement.
+		omittedColocate := baseSchema.Clone()
+		filteredProps := make([]doris.Property, 0, len(omittedColocate.Tables[0].Properties))
+		for _, p := range omittedColocate.Tables[0].Properties {
+			if p.Key != "colocate_with" {
+				filteredProps = append(filteredProps, p)
+			}
+		}
+		omittedColocate.Tables[0].Properties = filteredProps
+		detachStmts, err := doris.Diff(baseSchema, omittedColocate)
+		if err != nil {
+			t.Fatalf("Diff omitting colocate_with failed: %v", err)
+		}
+		detachSQL := strings.TrimSpace(doris.FormatStatements(detachStmts))
+		wantDetachSQL := `ALTER TABLE internal.tenant_test.patients SET ("colocate_with" = "");`
+		if detachSQL != wantDetachSQL {
+			t.Fatalf("unexpected detach SQL:\ngot:  %s\nwant: %s", detachSQL, wantDetachSQL)
+		}
+		parsedDetach, err := doris.ParseStatements(detachSQL)
+		if err != nil {
+			t.Fatalf("ParseStatements(detachSQL): %v", err)
+		}
+		detachedSchema, err := doris.ReplayStatements(append(baseStmts, parsedDetach...))
+		if err != nil {
+			t.Fatalf("ReplayStatements detach failed: %v", err)
+		}
+		if again, err := doris.Diff(detachedSchema, omittedColocate); err != nil || len(again) != 0 {
+			t.Fatalf("expected idempotent 0-stmt diff after detach, got stmts=%+v err=%v", again, err)
+		}
+
+		// Absent current colocate_with matches explicit empty desired colocate_with (no redundant detach).
+		explicitEmpty := omittedColocate.Clone()
+		explicitEmpty.Tables[0].SetProperty("colocate_with", "")
+		if noop, err := doris.Diff(omittedColocate, explicitEmpty); err != nil || len(noop) != 0 {
+			t.Fatalf("expected 0-stmt diff for absent vs empty colocate_with, got stmts=%+v err=%v", noop, err)
+		}
 	})
 
 	t.Run("DORIS004_NO_COLUMN_DROP", func(t *testing.T) {

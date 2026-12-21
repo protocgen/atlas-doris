@@ -285,6 +285,17 @@ func diffTable(current, desired *TableDef, opts DiffOptions) []Statement {
 			Properties:  []Property{{Key: dp.Key, Value: dp.Value}},
 		})
 	}
+	// If current belongs to a colocate group and desired omits colocate_with,
+	// emit an explicit detach so migrate diff converges instead of reporting a no-op.
+	if curColocate := strings.TrimSpace(current.ColocateGroup()); curColocate != "" {
+		if _, hasDesiredColocate := desired.GetProperty("colocate_with"); !hasDesiredColocate {
+			stmts = append(stmts, Statement{
+				Kind:        StmtAlterTableSetProperties,
+				TargetTable: targetName,
+				Properties:  []Property{{Key: "colocate_with", Value: ""}},
+			})
+		}
+	}
 
 	// 5. Table comment (Doris internal OLAP tables only; Iceberg comments are not altered here).
 	if desired.IsDorisInternalTable() && effectiveDorisTableComment(current) != effectiveDorisTableComment(desired) {
@@ -351,6 +362,9 @@ func schemaHasDatabaseObjects(s *Schema, db *DatabaseDef) bool {
 }
 
 func tablePropertyMatches(curProps map[string]string, key, desiredVal string) bool {
+	if key == "colocate_with" {
+		return strings.TrimSpace(curProps[key]) == strings.TrimSpace(desiredVal)
+	}
 	if curVal, exists := curProps[key]; exists {
 		return curVal == desiredVal
 	}

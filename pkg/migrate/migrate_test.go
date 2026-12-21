@@ -3244,3 +3244,66 @@ PROPERTIES (
 		t.Fatalf("expected assigned colocate_with=%q, got %q", "azra_study_group", got)
 	}
 }
+
+func TestDiffAndWrite_ColocateWithOmittedDetach(t *testing.T) {
+	dir := t.TempDir()
+	baseline := `CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.imaging_studies (
+    study_uid VARCHAR(128) NOT NULL,
+    patient_id VARCHAR(64) NOT NULL DEFAULT ""
+)
+UNIQUE KEY(study_uid)
+DISTRIBUTED BY HASH(study_uid) BUCKETS 4
+PROPERTIES (
+    "enable_unique_key_merge_on_write" = "true",
+    "colocate_with" = "azra_study_group"
+);
+`
+	if err := os.WriteFile(filepath.Join(dir, "00000000000000_baseline.sql"), []byte(baseline), 0o644); err != nil {
+		t.Fatalf("write baseline: %v", err)
+	}
+	if err := migrate.HashDir(dir); err != nil {
+		t.Fatalf("HashDir: %v", err)
+	}
+
+	desiredSQL := `CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.imaging_studies (
+    study_uid VARCHAR(128) NOT NULL,
+    patient_id VARCHAR(64) NOT NULL DEFAULT ""
+)
+UNIQUE KEY(study_uid)
+DISTRIBUTED BY HASH(study_uid) BUCKETS 4
+PROPERTIES (
+    "enable_unique_key_merge_on_write" = "true"
+);
+`
+	desired, err := doris.ParseSchema(desiredSQL)
+	if err != nil {
+		t.Fatalf("ParseSchema(desired): %v", err)
+	}
+
+	fname, stmts, err := migrate.DiffAndWrite(dir, "detach_colocate", desired, migrate.DiffWriteOptions{
+		Version: "20261221000001",
+	})
+	if err != nil {
+		t.Fatalf("DiffAndWrite detach failed: %v", err)
+	}
+	if fname != "20261221000001_detach_colocate.sql" || len(stmts) != 1 {
+		t.Fatalf("expected 1 detach statement in 20261221000001_detach_colocate.sql, got file=%q stmts=%+v", fname, stmts)
+	}
+	gotSQL := strings.TrimSpace(doris.FormatStatements(stmts))
+	wantSQL := `ALTER TABLE internal.tenant_${TENANT_SLUG}.imaging_studies SET ("colocate_with" = "");`
+	if gotSQL != wantSQL {
+		t.Fatalf("unexpected detach SQL:\ngot:  %s\nwant: %s", gotSQL, wantSQL)
+	}
+
+	if err := migrate.ValidateDir(dir, doris.LintOptions{}); err != nil {
+		t.Fatalf("ValidateDir failed: %v", err)
+	}
+
+	noopFile, noopStmts, err := migrate.DiffAndWrite(dir, "noop", desired, migrate.DiffWriteOptions{})
+	if err != nil {
+		t.Fatalf("second DiffAndWrite failed: %v", err)
+	}
+	if noopFile != "" || len(noopStmts) != 0 {
+		t.Fatalf("expected 0-stmt no-op on second DiffAndWrite, got file=%q stmts=%+v", noopFile, noopStmts)
+	}
+}

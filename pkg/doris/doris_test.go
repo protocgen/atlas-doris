@@ -219,10 +219,54 @@ PROPERTIES (
 		violations := doris.LintSchemaEvolution(baseSchema, after, doris.LintOptions{})
 		assertHasRule(t, violations, doris.DORIS003_IMMUTABLE_DISTRIBUTION)
 
-		// Mutating colocate_with on an existing table is also blocked by DORIS003
+		// Online colocate_with assignment, change, and detach are allowed when hash distribution is unchanged.
+		withoutColocate := baseSchema.Clone()
+		withoutColocate.Tables[0].SetProperty("colocate_with", "")
+		assignColocate := withoutColocate.Clone()
+		assignColocate.Tables[0].SetProperty("colocate_with", "azra_study_group")
+		if v := doris.LintSchemaEvolution(withoutColocate, assignColocate, doris.LintOptions{}); len(v) != 0 {
+			t.Fatalf("expected 0 violations assigning colocate_with, got %v", v)
+		}
+
 		afterColocate := baseSchema.Clone()
 		afterColocate.Tables[0].SetProperty("colocate_with", "other_group")
-		assertHasRule(t, doris.LintSchemaEvolution(baseSchema, afterColocate, doris.LintOptions{}), doris.DORIS003_IMMUTABLE_DISTRIBUTION)
+		if v := doris.LintSchemaEvolution(baseSchema, afterColocate, doris.LintOptions{}); len(v) != 0 {
+			t.Fatalf("expected 0 violations changing colocate_with, got %v", v)
+		}
+
+		clearColocate := baseSchema.Clone()
+		clearColocate.Tables[0].SetProperty("colocate_with", "")
+		if v := doris.LintSchemaEvolution(baseSchema, clearColocate, doris.LintOptions{}); len(v) != 0 {
+			t.Fatalf("expected 0 violations clearing colocate_with, got %v", v)
+		}
+
+		diffStmts, err := doris.Diff(baseSchema, afterColocate)
+		if err != nil {
+			t.Fatalf("Diff changing colocate_with failed: %v", err)
+		}
+		if len(diffStmts) != 1 || diffStmts[0].Kind != doris.StmtAlterTableSetProperties {
+			t.Fatalf("expected 1 ALTER TABLE SET statement, got %+v", diffStmts)
+		}
+		diffSQL := doris.FormatStatements(diffStmts)
+		wantSQL := `ALTER TABLE internal.tenant_test.patients SET ("colocate_with" = "other_group");`
+		if strings.TrimSpace(diffSQL) != wantSQL {
+			t.Fatalf("unexpected diff SQL:\ngot:  %s\nwant: %s", strings.TrimSpace(diffSQL), wantSQL)
+		}
+		baseStmts, err := doris.ParseStatements(doris.FormatSchema(baseSchema))
+		if err != nil {
+			t.Fatalf("ParseStatements(baseSchema): %v", err)
+		}
+		parsedDiff, err := doris.ParseStatements(diffSQL)
+		if err != nil {
+			t.Fatalf("ParseStatements(diffSQL): %v", err)
+		}
+		replayed, err := doris.ReplayStatements(append(baseStmts, parsedDiff...))
+		if err != nil {
+			t.Fatalf("ReplayStatements failed: %v", err)
+		}
+		if got := replayed.Tables[0].ColocateGroup(); got != "other_group" {
+			t.Fatalf("expected replayed colocate_with=%q, got %q", "other_group", got)
+		}
 	})
 
 	t.Run("DORIS004_NO_COLUMN_DROP", func(t *testing.T) {

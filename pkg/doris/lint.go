@@ -343,7 +343,8 @@ func LintTableEvolution(before, after *TableDef, opts LintOptions) []Violation {
 		})
 	}
 
-	// DORIS003_IMMUTABLE_DISTRIBUTION: Block mutating DISTRIBUTED BY HASH columns or colocate_with group.
+	// DORIS003_IMMUTABLE_DISTRIBUTION: Block mutating DISTRIBUTED BY HASH columns or PARTITION BY clause.
+	// Online ALTER TABLE ... SET ("colocate_with" = "...") is supported by Apache Doris when hash distribution is unchanged.
 	if !distributionHashEqual(before.Distribution, after.Distribution) {
 		distCol := ""
 		if after.Distribution != nil && len(after.Distribution.Columns) > 0 {
@@ -356,15 +357,6 @@ func LintTableEvolution(before, after *TableDef, opts LintOptions) []Violation {
 			TableName:  tblName,
 			ColumnName: distCol,
 			Message:    fmt.Sprintf("DISTRIBUTED BY HASH columns cannot be mutated on existing table (before=%v, after=%v)", distCols(before.Distribution), distCols(after.Distribution)),
-		})
-	}
-	beforeColocate := strings.TrimSpace(before.ColocateGroup())
-	afterColocate := strings.TrimSpace(after.ColocateGroup())
-	if beforeColocate != afterColocate {
-		violations = append(violations, Violation{
-			Rule:      DORIS003_IMMUTABLE_DISTRIBUTION,
-			TableName: tblName,
-			Message:   fmt.Sprintf("colocate_with group cannot be mutated on existing table (before=%q, after=%q)", beforeColocate, afterColocate),
 		})
 	}
 	if !partitionStrategyEqual(before.Partition, after.Partition) {

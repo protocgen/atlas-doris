@@ -52,7 +52,7 @@ go get github.com/protocgen/atlas-doris@latest
 |---------|------|-------------|
 | `DORIS001_IMMUTABLE_KEY` | Immutable Key Columns | Blocks mutating `UNIQUE KEY`, `DUPLICATE KEY`, or `AGGREGATE KEY` columns on an existing table and validates key column existence and scalar types. |
 | `DORIS002_IMMUTABLE_SEQUENCE` | Immutable Sequence Column | Blocks mutating `"function_column.sequence_col"` on an existing table, and ensures `sequence_col` is only set on `UNIQUE KEY` tables. |
-| `DORIS003_IMMUTABLE_DISTRIBUTION` | Immutable Hash Distribution | Blocks mutating `DISTRIBUTED BY HASH(...)` columns, `colocate_with`, or `PARTITION BY` keys on an existing table and validates distribution column existence and types. |
+| `DORIS003_IMMUTABLE_DISTRIBUTION` | Immutable Hash Distribution | Blocks mutating `DISTRIBUTED BY HASH(...)` columns or `PARTITION BY` keys on an existing table and validates distribution column existence and types. |
 | `DORIS004_NO_COLUMN_DROP` | Destructive Drop Guard | Blocks dropping existing columns or tables unless `--allow-drop-column` / `--allow-destructive` is explicitly passed. |
 | `DORIS005_NON_NULL_SCALAR_DEFAULT` | Scalar `NOT NULL` Default | Requires an explicit `DEFAULT "..."` on newly added `NOT NULL` scalar columns on existing tables. |
 | `DORIS006_SAFE_TYPE_EVOLUTION` | Safe LSC & Iceberg Widening | Restricts column type changes to safe widenings (`VARCHAR(m) -> VARCHAR(n)` for `n >= m`, `VARCHAR(m) -> STRING/TEXT`, `DATE -> DATETIME`, `DATETIME(p1) -> DATETIME(p2)` for `p2 >= p1`, `TINYINT -> SMALLINT -> INT -> BIGINT -> LARGEINT`, `FLOAT -> DOUBLE`, `DECIMAL(P1, S) -> DECIMAL(P2, S)` for `P2 >= P1`) and validates `ANN` index invariants (`hnsw`, `ivf`, `ivf_on_disk`, `ivfpq`). |

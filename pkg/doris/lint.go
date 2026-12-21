@@ -415,7 +415,7 @@ func LintTableEvolution(before, after *TableDef, opts LintOptions) []Violation {
 		if !existed {
 			// Newly added column: check DORIS005_NON_NULL_SCALAR_DEFAULT (except on Iceberg v2 tables,
 			// where diffTable automatically relaxes newly added columns to Nullable = true).
-			if !isIcebergV2 && !ac.Nullable && !IsNonScalarColumnType(ac.Type) && (!ac.HasDefault || strings.TrimSpace(ac.Default) == "") {
+			if !isIcebergV2 && !ac.Nullable && !IsNonScalarColumnType(ac.Type) && !HasValidExplicitDefault(ac) {
 				violations = append(violations, Violation{
 					Rule:       DORIS005_NON_NULL_SCALAR_DEFAULT,
 					TableName:  tblName,
@@ -743,6 +743,28 @@ func IsForbiddenColumnType(rawType string) bool {
 		}
 	}
 	return false
+}
+
+// IsStringColumnType reports whether sqlType is a Doris character/string scalar type
+// that permits an empty-string literal default (DEFAULT "").
+func IsStringColumnType(sqlType string) bool {
+	norm := NormalizeType(sqlType)
+	return norm == "STRING" || norm == "TEXT" ||
+		strings.HasPrefix(norm, "VARCHAR") ||
+		strings.HasPrefix(norm, "CHAR")
+}
+
+// HasValidExplicitDefault reports whether col declares an explicit DEFAULT valid
+// for DORIS005_NON_NULL_SCALAR_DEFAULT. String scalar types accept explicit
+// empty-string defaults (DEFAULT ""); non-string scalar types require a non-empty value.
+func HasValidExplicitDefault(col *ColumnDef) bool {
+	if col == nil || !col.HasDefault {
+		return false
+	}
+	if strings.TrimSpace(col.Default) != "" {
+		return true
+	}
+	return IsStringColumnType(col.Type)
 }
 
 // IsNonScalarColumnType reports whether rawType is a complex or semi-structured

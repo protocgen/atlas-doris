@@ -262,6 +262,50 @@ PROPERTIES (
 		if v := doris.LintSchemaEvolution(baseSchema, afterValid, doris.LintOptions{}); len(v) != 0 {
 			t.Fatalf("expected 0 violations when DEFAULT is provided, got %v", v)
 		}
+
+		// Explicit empty-string DEFAULT "" is valid on string scalar types.
+		for _, tc := range []struct {
+			name string
+			typ  string
+		}{
+			{name: "varchar_empty_default", typ: "VARCHAR(128)"},
+			{name: "char_empty_default", typ: "CHAR(8)"},
+			{name: "string_empty_default", typ: "STRING"},
+			{name: "text_empty_default", typ: "TEXT"},
+		} {
+			afterEmptyStr := baseSchema.Clone()
+			afterEmptyStr.Tables[0].Columns = append(afterEmptyStr.Tables[0].Columns, &doris.ColumnDef{
+				Name:       tc.name,
+				Type:       tc.typ,
+				Nullable:   false,
+				HasDefault: true,
+				Default:    "",
+			})
+			if v := doris.LintSchemaEvolution(baseSchema, afterEmptyStr, doris.LintOptions{}); len(v) != 0 {
+				t.Fatalf("expected 0 violations for %s NOT NULL DEFAULT \"\", got %v", tc.typ, v)
+			}
+		}
+
+		// Empty-string DEFAULT "" on non-string scalar type still triggers DORIS005.
+		afterBadInt := baseSchema.Clone()
+		afterBadInt.Tables[0].Columns = append(afterBadInt.Tables[0].Columns, &doris.ColumnDef{
+			Name:       "bad_int",
+			Type:       "INT",
+			Nullable:   false,
+			HasDefault: true,
+			Default:    "",
+		})
+		assertHasRule(t, doris.LintSchemaEvolution(baseSchema, afterBadInt, doris.LintOptions{}), doris.DORIS005_NON_NULL_SCALAR_DEFAULT)
+
+		// Missing DEFAULT on VARCHAR(128) NOT NULL still triggers DORIS005.
+		afterMissingVarchar := baseSchema.Clone()
+		afterMissingVarchar.Tables[0].Columns = append(afterMissingVarchar.Tables[0].Columns, &doris.ColumnDef{
+			Name:       "missing_def",
+			Type:       "VARCHAR(128)",
+			Nullable:   false,
+			HasDefault: false,
+		})
+		assertHasRule(t, doris.LintSchemaEvolution(baseSchema, afterMissingVarchar, doris.LintOptions{}), doris.DORIS005_NON_NULL_SCALAR_DEFAULT)
 	})
 
 	t.Run("DORIS006_SAFE_TYPE_EVOLUTION", func(t *testing.T) {

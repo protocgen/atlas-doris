@@ -3102,3 +3102,77 @@ func TestExecutor_ModifyCommentRunsSynchronously(t *testing.T) {
 		t.Fatalf("expected 0 SHOW ALTER TABLE COLUMN poll queries for synchronous MODIFY COMMENT, got %d (%v)", alterPolls, q.queryLog)
 	}
 }
+
+func TestDORIS005_EmptyStringDefaultInMigrations(t *testing.T) {
+	writeDir := func(t *testing.T, alterSQL string) string {
+		t.Helper()
+		dir := t.TempDir()
+		initSQL := "CREATE TABLE internal.tenant_${TENANT_SLUG}.events (id VARCHAR(64) NOT NULL) UNIQUE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 4;\n"
+		if err := os.WriteFile(filepath.Join(dir, "20261220000000_init.sql"), []byte(initSQL), 0o644); err != nil {
+			t.Fatalf("write init migration: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "20261220000001_alter.sql"), []byte(alterSQL), 0o644); err != nil {
+			t.Fatalf("write alter migration: %v", err)
+		}
+		if err := migrate.HashDir(dir); err != nil {
+			t.Fatalf("HashDir: %v", err)
+		}
+		return dir
+	}
+
+	t.Run("accepts_empty_string_default_on_varchar", func(t *testing.T) {
+		dir := writeDir(t, "ALTER TABLE internal.tenant_${TENANT_SLUG}.events ADD COLUMN idempotency_key VARCHAR(128) NOT NULL DEFAULT \"\";\n")
+		vs, err := migrate.LintDir(dir, nil, doris.LintOptions{})
+		if err != nil {
+			t.Fatalf("LintDir failed: %v", err)
+		}
+		for _, v := range vs {
+			if v.Rule == doris.DORIS005_NON_NULL_SCALAR_DEFAULT {
+				t.Fatalf("unexpected DORIS005 violation: %v", v)
+			}
+		}
+		if err := migrate.ValidateDir(dir, doris.LintOptions{}); err != nil {
+			t.Fatalf("ValidateDir failed: %v", err)
+		}
+	})
+
+	t.Run("rejects_empty_string_default_on_int", func(t *testing.T) {
+		dir := writeDir(t, "ALTER TABLE internal.tenant_${TENANT_SLUG}.events ADD COLUMN bad_int INT NOT NULL DEFAULT \"\";\n")
+		vs, err := migrate.LintDir(dir, nil, doris.LintOptions{})
+		if err != nil {
+			t.Fatalf("LintDir failed: %v", err)
+		}
+		found := false
+		for _, v := range vs {
+			if v.Rule == doris.DORIS005_NON_NULL_SCALAR_DEFAULT && v.ColumnName == "bad_int" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected DORIS005 violation on bad_int, got %v", vs)
+		}
+		if err := migrate.ValidateDir(dir, doris.LintOptions{}); err == nil || !strings.Contains(err.Error(), string(doris.DORIS005_NON_NULL_SCALAR_DEFAULT)) {
+			t.Fatalf("expected ValidateDir DORIS005 error for bad_int, got %v", err)
+		}
+	})
+
+	t.Run("rejects_missing_default_on_varchar", func(t *testing.T) {
+		dir := writeDir(t, "ALTER TABLE internal.tenant_${TENANT_SLUG}.events ADD COLUMN missing_def VARCHAR(64) NOT NULL;\n")
+		vs, err := migrate.LintDir(dir, nil, doris.LintOptions{})
+		if err != nil {
+			t.Fatalf("LintDir failed: %v", err)
+		}
+		found := false
+		for _, v := range vs {
+			if v.Rule == doris.DORIS005_NON_NULL_SCALAR_DEFAULT && v.ColumnName == "missing_def" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected DORIS005 violation on missing_def, got %v", vs)
+		}
+		if err := migrate.ValidateDir(dir, doris.LintOptions{}); err == nil || !strings.Contains(err.Error(), string(doris.DORIS005_NON_NULL_SCALAR_DEFAULT)) {
+			t.Fatalf("expected ValidateDir DORIS005 error for missing_def, got %v", err)
+		}
+	})
+}

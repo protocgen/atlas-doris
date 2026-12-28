@@ -1189,4 +1189,86 @@ PARTITION BY LIST (occurred_at) ();`
 		!strings.Contains(joined, "iceberg=[occurred_at]") {
 		t.Errorf("expected mismatch mentioning doris=[event_month] and iceberg=[occurred_at], got: %v", m)
 	}
+
+	// Case-insensitive match (unquoted and backticked mixed-case identifiers).
+	for _, tc := range []struct {
+		name     string
+		dorisExp string
+		iceExp   string
+	}{
+		{"unquoted_upper", "date_trunc(EVENT_MONTH, 'month')", "months(event_month)"},
+		{"backticked_mixed", "date_trunc(`Event_Month`, 'month')", "months(`EVENT_MONTH`)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ds, err := doris.ParseSchema(`CREATE TABLE internal.tenant_a.events (
+    event_id VARCHAR(64) NOT NULL,
+    event_month DATE NOT NULL,
+    occurred_at DATETIME NOT NULL
+)
+DUPLICATE KEY(event_id, event_month)
+AUTO PARTITION BY RANGE (` + tc.dorisExp + `) ()
+DISTRIBUTED BY HASH(event_id) BUCKETS 4;`)
+			if err != nil {
+				t.Fatalf("ParseSchema(doris): %v", err)
+			}
+			is, err := doris.ParseSchema(`CREATE TABLE azra_lake.tenant_a.events (
+    event_id STRING NOT NULL,
+    event_month DATE NOT NULL,
+    occurred_at DATETIME NOT NULL
+)
+ENGINE=iceberg
+PARTITION BY LIST (` + tc.iceExp + `) ();`)
+			if err != nil {
+				t.Fatalf("ParseSchema(ice): %v", err)
+			}
+			if got := CheckSchemaParity(ds, is); len(got) != 0 {
+				t.Errorf("expected case-insensitive parity match, got: %v", got)
+			}
+		})
+	}
+
+	// Case-insensitive different columns must mismatch (no empty-slice false pass).
+	dsDiff, err := doris.ParseSchema(`CREATE TABLE internal.tenant_a.events (
+    event_id VARCHAR(64) NOT NULL,
+    event_month DATE NOT NULL,
+    occurred_at DATETIME NOT NULL
+)
+DUPLICATE KEY(event_id, event_month)
+AUTO PARTITION BY RANGE (date_trunc(Event_Month, 'month')) ()
+DISTRIBUTED BY HASH(event_id) BUCKETS 4;`)
+	if err != nil {
+		t.Fatalf("ParseSchema(dsDiff): %v", err)
+	}
+	isDiff, err := doris.ParseSchema(`CREATE TABLE azra_lake.tenant_a.events (
+    event_id STRING NOT NULL,
+    event_month DATE NOT NULL,
+    occurred_at DATETIME NOT NULL
+)
+ENGINE=iceberg
+PARTITION BY LIST (months(Occurred_At)) ();`)
+	if err != nil {
+		t.Fatalf("ParseSchema(isDiff): %v", err)
+	}
+	diffM := CheckSchemaParity(dsDiff, isDiff)
+	diffJoined := strings.Join(diffM, "\n")
+	if !strings.Contains(diffJoined, "doris=[event_month]") || !strings.Contains(diffJoined, "iceberg=[occurred_at]") {
+		t.Errorf("expected case-insensitive mismatch for Event_Month vs Occurred_At, got: %v", diffM)
+	}
+
+	// Unresolved/undeclared column in partition expression must fail parity (no partial-set false pass).
+	isUnresolved, err := doris.ParseSchema(`CREATE TABLE azra_lake.tenant_a.events (
+    event_id STRING NOT NULL,
+    event_month DATE NOT NULL,
+    occurred_at DATETIME NOT NULL
+)
+ENGINE=iceberg
+PARTITION BY LIST (months(event_month), day(bogus_col)) ();`)
+	if err != nil {
+		t.Fatalf("ParseSchema(isUnresolved): %v", err)
+	}
+	unresM := CheckSchemaParity(dorisSchema, isUnresolved)
+	unresJoined := strings.Join(unresM, "\n")
+	if !strings.Contains(unresJoined, "unresolved") || !strings.Contains(unresJoined, "bogus_col") {
+		t.Errorf("expected unresolved partition column error mentioning bogus_col, got: %v", unresM)
+	}
 }

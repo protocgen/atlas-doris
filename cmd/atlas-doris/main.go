@@ -619,9 +619,11 @@ func CheckSchemaParity(dorisSchema, icebergSchema *doris.Schema) []string {
 		} else if dt.Partition == nil && it.Partition != nil && !isNonKeyIcebergPartition(dt, it.Partition) {
 			mismatches = append(mismatches, fmt.Sprintf("table %s: Iceberg partition presence mismatch (doris partitioned=false, iceberg partitioned=true)", k))
 		} else if dt.Partition != nil && it.Partition != nil {
-			dorisCols := partitionReferencedColumns(dt, dt.Partition)
-			iceCols := partitionReferencedColumns(dt, it.Partition)
-			if !stringSlicesEqual(dorisCols, iceCols) {
+			dorisCols, dorisUnresolved := partitionReferencedColumns(dt, dt.Partition)
+			iceCols, iceUnresolved := partitionReferencedColumns(dt, it.Partition)
+			if len(dorisUnresolved) > 0 || len(iceUnresolved) > 0 || len(dorisCols) == 0 || len(iceCols) == 0 {
+				mismatches = append(mismatches, fmt.Sprintf("table %s: Iceberg partition columns unresolved (doris=%v unresolved=%v, iceberg=%v unresolved=%v)", k, dorisCols, dorisUnresolved, iceCols, iceUnresolved))
+			} else if !stringSlicesEqual(dorisCols, iceCols) {
 				mismatches = append(mismatches, fmt.Sprintf("table %s: Iceberg partition columns mismatch (doris=%v, iceberg=%v)", k, dorisCols, iceCols))
 			}
 		}
@@ -638,45 +640,97 @@ func isNonKeyIcebergPartition(dt *doris.TableDef, icePart *doris.PartitionClause
 	if dt == nil || icePart == nil || dt.Key == nil || dt.Key.Kind != doris.KeyUnique {
 		return false
 	}
-	partCols := partitionReferencedColumns(dt, icePart)
-	if len(partCols) == 0 {
+	partCols, unresolved := partitionReferencedColumns(dt, icePart)
+	if len(partCols) == 0 || len(unresolved) > 0 {
 		return false
 	}
 	keySet := make(map[string]bool, len(dt.Key.Columns))
 	for _, kc := range dt.Key.Columns {
-		keySet[kc] = true
+		keySet[strings.ToLower(kc)] = true
 	}
 	for _, pc := range partCols {
 		if _, exists := dt.ColumnByName(pc); !exists {
 			return false
 		}
-		if keySet[pc] {
+		if keySet[strings.ToLower(pc)] {
 			return false
 		}
 	}
 	return true
 }
 
-// partitionReferencedColumns returns the column names referenced by icePart,
-// resolving expression partitions (icePart.RawExpr) against dt when icePart.Columns is empty.
-func partitionReferencedColumns(dt *doris.TableDef, icePart *doris.PartitionClause) []string {
+var partitionExprKeywords = map[string]bool{
+	"NULL":     true,
+	"TRUE":     true,
+	"FALSE":    true,
+	"AND":      true,
+	"OR":       true,
+	"NOT":      true,
+	"IS":       true,
+	"IN":       true,
+	"AS":       true,
+	"CASE":     true,
+	"WHEN":     true,
+	"THEN":     true,
+	"ELSE":     true,
+	"END":      true,
+	"ASC":      true,
+	"DESC":     true,
+	"INTERVAL": true,
+	"FROM":     true,
+	"FOR":      true,
+}
+
+func buildLowerColMap(dt *doris.TableDef) map[string]string {
+	m := make(map[string]string, len(dt.Columns))
+	for _, c := range dt.Columns {
+		m[strings.ToLower(c.Name)] = c.Name
+	}
+	return m
+}
+
+// partitionReferencedColumns returns the canonical column names referenced by icePart,
+// resolving both explicit column lists and expression partitions (icePart.RawExpr)
+// case-insensitively against dt, plus any unresolved identifier references.
+func partitionReferencedColumns(dt *doris.TableDef, icePart *doris.PartitionClause) (cols []string, unresolved []string) {
 	if icePart == nil {
-		return nil
+		return nil, nil
 	}
 	if len(icePart.Columns) > 0 {
-		return icePart.Columns
+		if dt == nil {
+			return icePart.Columns, nil
+		}
+		colByLower := buildLowerColMap(dt)
+		seen := make(map[string]bool, len(icePart.Columns))
+		seenUnres := make(map[string]bool)
+		for _, raw := range icePart.Columns {
+			lower := strings.ToLower(raw)
+			if canon, ok := colByLower[lower]; ok {
+				if !seen[canon] {
+					seen[canon] = true
+					cols = append(cols, canon)
+				}
+			} else if !seenUnres[lower] {
+				seenUnres[lower] = true
+				unresolved = append(unresolved, raw)
+			}
+		}
+		return cols, unresolved
 	}
 	if strings.TrimSpace(icePart.RawExpr) == "" || dt == nil {
-		return nil
+		return nil, nil
 	}
 	return extractExprColumnRefs(dt, icePart.RawExpr)
 }
 
 // extractExprColumnRefs extracts table column identifiers referenced in an Iceberg
-// partition expression such as "day(event_date)" or "bucket(16, patient_id)".
-func extractExprColumnRefs(dt *doris.TableDef, expr string) []string {
-	var cols []string
+// or Doris partition expression such as "day(event_date)", "bucket(16, patient_id)",
+// or "date_trunc(event_month, 'month')", resolving identifiers case-insensitively
+// and returning both resolved canonical column names and any unresolved identifiers.
+func extractExprColumnRefs(dt *doris.TableDef, expr string) (cols []string, unresolved []string) {
+	colByLower := buildLowerColMap(dt)
 	seen := make(map[string]bool)
+	seenUnres := make(map[string]bool)
 	n := len(expr)
 	for i := 0; i < n; {
 		ch := expr[i]
@@ -706,9 +760,15 @@ func extractExprColumnRefs(dt *doris.TableDef, expr string) []string {
 				i++
 			}
 			if ident != "" {
-				if _, exists := dt.ColumnByName(ident); exists && !seen[ident] {
-					seen[ident] = true
-					cols = append(cols, ident)
+				lower := strings.ToLower(ident)
+				if canon, ok := colByLower[lower]; ok {
+					if !seen[canon] {
+						seen[canon] = true
+						cols = append(cols, canon)
+					}
+				} else if !seenUnres[lower] {
+					seenUnres[lower] = true
+					unresolved = append(unresolved, ident)
 				}
 			}
 			continue
@@ -733,15 +793,22 @@ func extractExprColumnRefs(dt *doris.TableDef, expr string) []string {
 			if j < n && expr[j] == '(' {
 				continue
 			}
-			if _, exists := dt.ColumnByName(ident); exists && !seen[ident] {
-				seen[ident] = true
-				cols = append(cols, ident)
+			upper := strings.ToUpper(ident)
+			lower := strings.ToLower(ident)
+			if canon, ok := colByLower[lower]; ok {
+				if !seen[canon] {
+					seen[canon] = true
+					cols = append(cols, canon)
+				}
+			} else if !partitionExprKeywords[upper] && !seenUnres[lower] {
+				seenUnres[lower] = true
+				unresolved = append(unresolved, ident)
 			}
 			continue
 		}
 		i++
 	}
-	return cols
+	return cols, unresolved
 }
 
 func parityTableKey(t *doris.TableDef) string {

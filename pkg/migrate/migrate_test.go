@@ -3307,3 +3307,44 @@ PROPERTIES (
 		t.Fatalf("expected 0-stmt no-op on second DiffAndWrite, got file=%q stmts=%+v", noopFile, noopStmts)
 	}
 }
+
+func TestValidateAndNormalizeVarValue_BucketVars(t *testing.T) {
+	keys := []string{"TENANT_BUCKETS", "TENANT_SMALL_BUCKETS", "TENANT_CONFIG_BUCKETS"}
+	validCases := []struct {
+		in   string
+		want string
+	}{
+		{"1", "1"},
+		{"16", "16"},
+		{" 4 ", "4"},
+		{"AUTO", "AUTO"},
+		{"auto", "AUTO"},
+		{"Auto", "AUTO"},
+	}
+	invalidCases := []string{"0", "-1", "abc", "1.5", ""}
+
+	for _, key := range keys {
+		for _, tc := range validCases {
+			got, err := migrate.ValidateAndNormalizeVarValue(key, tc.in)
+			if err != nil {
+				t.Errorf("%s=%q: unexpected error: %v", key, tc.in, err)
+			} else if got != tc.want {
+				t.Errorf("%s=%q: got %q, want %q", key, tc.in, got, tc.want)
+			}
+		}
+		for _, in := range invalidCases {
+			_, err := migrate.ValidateAndNormalizeVarValue(key, in)
+			if err == nil {
+				t.Errorf("%s=%q: expected error, got nil", key, in)
+				continue
+			}
+			if in != "" && !strings.Contains(err.Error(), key) {
+				t.Errorf("%s=%q: expected error to mention %s, got: %v", key, in, key, err)
+			}
+		}
+		// Lowercase key should still match case-insensitively and report uppercase key in error.
+		if _, err := migrate.ValidateAndNormalizeVarValue(strings.ToLower(key), "0"); err == nil || !strings.Contains(err.Error(), key) {
+			t.Errorf("%s=0: expected error mentioning %s, got: %v", strings.ToLower(key), key, err)
+		}
+	}
+}

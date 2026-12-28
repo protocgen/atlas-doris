@@ -1138,3 +1138,55 @@ func TestStage1B_CLIFixes(t *testing.T) {
 		t.Errorf("expected invalid --url in --dry-run mode to dial & report error, got code=%d err=%s", code, errOut)
 	}
 }
+
+func TestCheckSchemaParity_AutoPartitionRangeVsList(t *testing.T) {
+	dorisSQL := `CREATE TABLE internal.tenant_a.events (
+    event_id VARCHAR(64) NOT NULL,
+    event_month DATE NOT NULL,
+    occurred_at DATETIME NOT NULL
+)
+DUPLICATE KEY(event_id, event_month)
+AUTO PARTITION BY RANGE (date_trunc(event_month, 'month')) ()
+DISTRIBUTED BY HASH(event_id) BUCKETS 4;`
+
+	dorisSchema, err := doris.ParseSchema(dorisSQL)
+	if err != nil {
+		t.Fatalf("ParseSchema(doris): %v", err)
+	}
+
+	iceMatchSQL := `CREATE TABLE azra_lake.tenant_a.events (
+    event_id STRING NOT NULL,
+    event_month DATE NOT NULL,
+    occurred_at DATETIME NOT NULL
+)
+ENGINE=iceberg
+PARTITION BY LIST (event_month) ();`
+
+	iceMatchSchema, err := doris.ParseSchema(iceMatchSQL)
+	if err != nil {
+		t.Fatalf("ParseSchema(iceMatch): %v", err)
+	}
+	if m := CheckSchemaParity(dorisSchema, iceMatchSchema); len(m) != 0 {
+		t.Errorf("expected AUTO PARTITION BY RANGE (date_trunc(event_month, 'month')) to match Iceberg PARTITION BY LIST (event_month), got: %v", m)
+	}
+
+	iceMismatchSQL := `CREATE TABLE azra_lake.tenant_a.events (
+    event_id STRING NOT NULL,
+    event_month DATE NOT NULL,
+    occurred_at DATETIME NOT NULL
+)
+ENGINE=iceberg
+PARTITION BY LIST (occurred_at) ();`
+
+	iceMismatchSchema, err := doris.ParseSchema(iceMismatchSQL)
+	if err != nil {
+		t.Fatalf("ParseSchema(iceMismatch): %v", err)
+	}
+	m := CheckSchemaParity(dorisSchema, iceMismatchSchema)
+	joined := strings.Join(m, "\n")
+	if !strings.Contains(joined, "Iceberg partition columns mismatch") ||
+		!strings.Contains(joined, "doris=[event_month]") ||
+		!strings.Contains(joined, "iceberg=[occurred_at]") {
+		t.Errorf("expected mismatch mentioning doris=[event_month] and iceberg=[occurred_at], got: %v", m)
+	}
+}

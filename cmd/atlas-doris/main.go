@@ -619,8 +619,10 @@ func CheckSchemaParity(dorisSchema, icebergSchema *doris.Schema) []string {
 		} else if dt.Partition == nil && it.Partition != nil && !isNonKeyIcebergPartition(dt, it.Partition) {
 			mismatches = append(mismatches, fmt.Sprintf("table %s: Iceberg partition presence mismatch (doris partitioned=false, iceberg partitioned=true)", k))
 		} else if dt.Partition != nil && it.Partition != nil {
-			if !stringSlicesEqual(dt.Partition.Columns, it.Partition.Columns) {
-				mismatches = append(mismatches, fmt.Sprintf("table %s: Iceberg partition columns mismatch (doris=%v, iceberg=%v)", k, dt.Partition.Columns, it.Partition.Columns))
+			dorisCols := partitionReferencedColumns(dt, dt.Partition)
+			iceCols := partitionReferencedColumns(dt, it.Partition)
+			if !stringSlicesEqual(dorisCols, iceCols) {
+				mismatches = append(mismatches, fmt.Sprintf("table %s: Iceberg partition columns mismatch (doris=%v, iceberg=%v)", k, dorisCols, iceCols))
 			}
 		}
 	}

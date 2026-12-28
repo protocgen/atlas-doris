@@ -1940,13 +1940,13 @@ func ValidateAndNormalizeVarValue(key, val string) (string, error) {
 			return "", fmt.Errorf("TENANT_SLUG %q must be a valid SQL identifier ([a-zA-Z_][a-zA-Z0-9_-]*)", val)
 		}
 		return slug, nil
-	case "TENANT_BUCKETS":
+	case "TENANT_BUCKETS", "TENANT_SMALL_BUCKETS", "TENANT_CONFIG_BUCKETS":
 		if strings.EqualFold(v, "AUTO") {
 			return "AUTO", nil
 		}
 		n, err := strconv.Atoi(v)
 		if err != nil || n <= 0 {
-			return "", fmt.Errorf("TENANT_BUCKETS %q must be a positive integer or AUTO", val)
+			return "", fmt.Errorf("%s %q must be a positive integer or AUTO", strings.ToUpper(key), val)
 		}
 		return strconv.Itoa(n), nil
 	default:

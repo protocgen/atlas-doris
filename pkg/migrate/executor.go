@@ -1915,25 +1915,26 @@ func SubstituteVars(sqlText string, vars map[string]string) (string, error) {
 // ValidateAndNormalizeVarValue validates a template variable value against SQL injection
 // and normalizes special variables such as TENANT_SLUG and TENANT_BUCKETS.
 func ValidateAndNormalizeVarValue(key, val string) (string, error) {
+	normKey := strings.ToUpper(key)
 	v := strings.TrimSpace(val)
 	if v == "" {
-		return "", fmt.Errorf("template variable %s cannot be empty", key)
+		return "", fmt.Errorf("template variable %s cannot be empty", normKey)
 	}
 	for i := 0; i < len(v); i++ {
 		ch := v[i]
 		if ch < 0x20 || ch > 0x7e {
-			return "", fmt.Errorf("template variable %s contains non-printable character", key)
+			return "", fmt.Errorf("template variable %s contains non-printable character", normKey)
 		}
 		switch ch {
 		case '"', '\'', '`', '\\', ';', '#':
-			return "", fmt.Errorf("template variable %s contains forbidden SQL metacharacter %q", key, string(ch))
+			return "", fmt.Errorf("template variable %s contains forbidden SQL metacharacter %q", normKey, string(ch))
 		}
 	}
 	if strings.Contains(v, "--") || strings.Contains(v, "/*") || strings.Contains(v, "*/") {
-		return "", fmt.Errorf("template variable %s contains forbidden SQL comment token", key)
+		return "", fmt.Errorf("template variable %s contains forbidden SQL comment token", normKey)
 	}
 
-	switch strings.ToUpper(key) {
+	switch normKey {
 	case "TENANT_SLUG":
 		slug := strings.ReplaceAll(v, "-", "_")
 		if !isValidVarName(slug) {
@@ -1946,7 +1947,7 @@ func ValidateAndNormalizeVarValue(key, val string) (string, error) {
 		}
 		n, err := strconv.Atoi(v)
 		if err != nil || n <= 0 {
-			return "", fmt.Errorf("%s %q must be a positive integer or AUTO", strings.ToUpper(key), val)
+			return "", fmt.Errorf("%s %q must be a positive integer or AUTO", normKey, val)
 		}
 		return strconv.Itoa(n), nil
 	default:

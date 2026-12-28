@@ -3338,13 +3338,15 @@ func TestValidateAndNormalizeVarValue_BucketVars(t *testing.T) {
 				t.Errorf("%s=%q: expected error, got nil", key, in)
 				continue
 			}
-			if in != "" && !strings.Contains(err.Error(), key) {
+			if !strings.Contains(err.Error(), key) {
 				t.Errorf("%s=%q: expected error to mention %s, got: %v", key, in, key, err)
 			}
 		}
-		// Lowercase key should still match case-insensitively and report uppercase key in error.
-		if _, err := migrate.ValidateAndNormalizeVarValue(strings.ToLower(key), "0"); err == nil || !strings.Contains(err.Error(), key) {
-			t.Errorf("%s=0: expected error mentioning %s, got: %v", strings.ToLower(key), key, err)
+		// Lowercase key should still match case-insensitively and report uppercase key across all error paths.
+		for _, badVal := range []string{"0", "", ";"} {
+			if _, err := migrate.ValidateAndNormalizeVarValue(strings.ToLower(key), badVal); err == nil || !strings.Contains(err.Error(), key) {
+				t.Errorf("%s=%q: expected error mentioning %s, got: %v", strings.ToLower(key), badVal, key, err)
+			}
 		}
 	}
 }

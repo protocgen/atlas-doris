@@ -153,6 +153,54 @@ func lintTableKeyAndANN(t *TableDef, colByName map[string]*ColumnDef) []Violatio
 		}
 	}
 
+	if len(t.ClusterBy) > 0 {
+		if t.Key != nil && t.Key.Kind != KeyUnique {
+			violations = append(violations, Violation{
+				Rule:      DORIS001_IMMUTABLE_KEY,
+				TableName: tblName,
+				Message:   fmt.Sprintf("CLUSTER BY is only supported on UNIQUE KEY merge-on-write tables (found %s KEY)", t.Key.Kind),
+			})
+		} else if mow, hasMoW := t.GetProperty("enable_unique_key_merge_on_write"); hasMoW && strings.EqualFold(strings.TrimSpace(mow), "false") {
+			violations = append(violations, Violation{
+				Rule:      DORIS001_IMMUTABLE_KEY,
+				TableName: tblName,
+				Message:   `CLUSTER BY is only supported when "enable_unique_key_merge_on_write" is enabled`,
+			})
+		}
+		colByLower := make(map[string]*ColumnDef, len(colByName))
+		for k, v := range colByName {
+			colByLower[strings.ToLower(k)] = v
+		}
+		for _, cc := range t.ClusterBy {
+			col, ok := colByLower[strings.ToLower(cc)]
+			if !ok {
+				violations = append(violations, Violation{
+					Rule:       DORIS001_IMMUTABLE_KEY,
+					TableName:  tblName,
+					ColumnName: cc,
+					Message:    fmt.Sprintf("CLUSTER BY column %q does not exist in table", cc),
+				})
+				continue
+			}
+			upperType := NormalizeType(col.Type)
+			if upperType == "FLOAT" || upperType == "DOUBLE" {
+				violations = append(violations, Violation{
+					Rule:       DORIS001_IMMUTABLE_KEY,
+					TableName:  tblName,
+					ColumnName: cc,
+					Message:    fmt.Sprintf("CLUSTER BY column %q uses floating-point type %s (prohibited by Doris)", cc, col.Type),
+				})
+			} else if isIneligibleKeyOrHashType(upperType, col.Type) {
+				violations = append(violations, Violation{
+					Rule:       DORIS001_IMMUTABLE_KEY,
+					TableName:  tblName,
+					ColumnName: cc,
+					Message:    fmt.Sprintf("CLUSTER BY column %q uses ineligible key type %s", cc, col.Type),
+				})
+			}
+		}
+	}
+
 	if t.Distribution != nil {
 		isHashDist := t.Distribution.Kind == "" || strings.EqualFold(t.Distribution.Kind, "HASH")
 		requireKeyMembership := isHashDist && t.Key != nil && (t.Key.Kind == KeyUnique || t.Key.Kind == KeyAggregate) && len(t.Key.Columns) > 0
@@ -383,6 +431,13 @@ func LintTableEvolution(before, after *TableDef, opts LintOptions) []Violation {
 			Rule:      DORIS001_IMMUTABLE_KEY,
 			TableName: tblName,
 			Message:   fmt.Sprintf("table key clause cannot be mutated on existing table (before=%s, after=%s)", formatKeyDebug(before.Key), formatKeyDebug(after.Key)),
+		})
+	}
+	if !stringSlicesEqualCI(before.ClusterBy, after.ClusterBy) {
+		violations = append(violations, Violation{
+			Rule:      DORIS001_IMMUTABLE_KEY,
+			TableName: tblName,
+			Message:   fmt.Sprintf("CLUSTER BY clause cannot be mutated on existing table (before=(%s), after=(%s))", strings.Join(before.ClusterBy, ", "), strings.Join(after.ClusterBy, ", ")),
 		})
 	}
 

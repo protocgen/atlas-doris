@@ -511,3 +511,164 @@ ALTER TABLE internal.tenant_${TENANT_SLUG}.clustered MODIFY DISTRIBUTION DISTRIB
 		t.Fatalf("expected formatted SQL to contain CLUSTER BY(updated_at), got:\n%s", formatted)
 	}
 }
+
+func TestCompareTable_ColumnsIndexesRollupsAndAliases(t *testing.T) {
+	exp := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.full (
+    id VARCHAR(64) NOT NULL,
+    a INT NOT NULL DEFAULT "1" COMMENT 'col a',
+    b VARCHAR(32),
+    INDEX idx_a (a) USING INVERTED,
+    INDEX idx_b (b) USING INVERTED
+)
+UNIQUE KEY(id)
+COMMENT 'table exp'
+DISTRIBUTED BY HASH(id) BUCKETS 4
+ROLLUP (r1 (id, a))
+PROPERTIES (
+    "compression" = "zstd",
+    "replication_num" = "1"
+);`)
+	act := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.full (
+    id VARCHAR(64) NOT NULL,
+    b VARCHAR(64) NOT NULL,
+    a BIGINT NOT NULL DEFAULT "2" COMMENT 'col a2',
+    c INT,
+    INDEX idx_a (a) USING NGRAM_BF PROPERTIES ("gram_size" = "3", "bf_size" = "256"),
+    INDEX idx_c (c) USING INVERTED
+)
+UNIQUE KEY(id)
+COMMENT 'table act'
+DISTRIBUTED BY RANDOM BUCKETS 4
+ROLLUP (r1 (id, b))
+PROPERTIES (
+    "compression" = "lz4f",
+    "replication_allocation" = "tag.location.default: 1",
+    "custom_extra" = "val"
+);`)
+
+	rep := doris.CompareSchemas(exp, act, doris.CompareOptions{
+		Target:                 "doris",
+		IncludeTables:          []string{"full"},
+		NormalizeDorisDefaults: true,
+	})
+	if !rep.HasDrift() || !rep.HasSeverity(doris.DriftBreaking) || !rep.HasSeverity(doris.DriftMutable) || !rep.HasSeverity(doris.DriftInfo) {
+		t.Fatalf("expected findings at all severities, got %+v", rep.Findings)
+	}
+	kinds := findDriftKinds(rep)
+	for _, want := range []doris.DriftKind{
+		doris.DriftDistributionChanged,
+		doris.DriftRollupChanged,
+		doris.DriftTableCommentChanged,
+		doris.DriftColumnType,
+		doris.DriftColumnNullability,
+		doris.DriftColumnDefault,
+		doris.DriftColumnComment,
+		doris.DriftColumnExtra,
+		doris.DriftColumnOrder,
+		doris.DriftIndexChanged,
+		doris.DriftIndexMissing,
+		doris.DriftIndexExtra,
+		doris.DriftPropertyChanged,
+		doris.DriftPropertyExtra,
+	} {
+		if !slices.Contains(kinds, want) {
+			t.Errorf("expected finding kind %q in %v (findings=%+v)", want, kinds, rep.Findings)
+		}
+	}
+	// Ensure String() renders cleanly.
+	if s := rep.Findings[0].String(); !strings.Contains(s, "[DRIFT]") {
+		t.Errorf("unexpected DriftFinding.String(): %q", s)
+	}
+
+	// Iceberg catalog normalization + codec alias symmetry.
+	iceExp := mustParseSchema(t, `
+CREATE TABLE azra_lake.tenant_a.items (id STRING NOT NULL)
+PROPERTIES ("write.parquet.compression-codec" = "zstd");`)
+	iceAct := mustParseSchema(t, `
+CREATE TABLE iceberg.tenant_a.items (id STRING NOT NULL)
+PROPERTIES ("compression_codec" = "ZSTD");`)
+	iceRep := doris.CompareSchemas(iceExp, iceAct, doris.CompareOptions{
+		Target:                  "iceberg",
+		NormalizeIcebergCatalog: true,
+		IgnoreComments:          true,
+	})
+	if iceRep.HasDrift() {
+		t.Fatalf("expected Iceberg catalog + codec alias match, got %+v", iceRep.Findings)
+	}
+
+	// Reversed codec alias + replication alias.
+	iceAct2 := mustParseSchema(t, `
+CREATE TABLE azra_lake.tenant_a.items (id STRING NOT NULL)
+PROPERTIES ("compression_codec" = "zstd");`)
+	iceExp2 := mustParseSchema(t, `
+CREATE TABLE azra_lake.tenant_a.items (id STRING NOT NULL)
+PROPERTIES ("write.parquet.compression-codec" = "zstd");`)
+	if r := doris.CompareSchemas(iceAct2, iceExp2, doris.CompareOptions{Target: "iceberg"}); r.HasDrift() {
+		t.Fatalf("expected reversed Iceberg codec alias match, got %+v", r.Findings)
+	}
+
+	// Dynamic partition WEEK/MONTH defaults and FE-injected defaults.
+	dpA := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.w (id VARCHAR(64) NOT NULL, dt DATEV2 NOT NULL)
+DUPLICATE KEY(id) PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(id) BUCKETS 2
+PROPERTIES (
+    "dynamic_partition.enable" = "true",
+    "dynamic_partition.time_unit" = "WEEK",
+    "dynamic_partition.start" = "-4",
+    "dynamic_partition.end" = "2",
+    "dynamic_partition.start_day_of_week" = "1",
+    "dynamic_partition.reserved_history_periods" = "NULL",
+    "dynamic_partition.hot_partition_num" = "0",
+    "dynamic_partition.storage_policy" = "",
+    "dynamic_partition.replication_allocation" = "tag.location.default: 1",
+    "dynamic_partition.create_history_partition" = "true",
+    "dynamic_partition.history_partition_num" = "-1"
+);`)
+	dpB := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.w (id VARCHAR(64) NOT NULL, dt DATEV2 NOT NULL)
+DUPLICATE KEY(id) PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(id) BUCKETS 2
+PROPERTIES (
+    "dynamic_partition.enable" = "true",
+    "dynamic_partition.time_unit" = "WEEK",
+    "dynamic_partition.start" = "-4",
+    "dynamic_partition.end" = "2",
+    "dynamic_partition.create_history_partition" = "true"
+);`)
+	if r := doris.CompareSchemas(dpA, dpB, doris.CompareOptions{NormalizeDorisDefaults: true}); r.HasDrift() {
+		t.Fatalf("expected FE dynamic_partition defaults match, got %+v", r.Findings)
+	}
+
+	// IgnorePropertyPrefixes and IgnoreProperties.
+	if r := doris.CompareSchemas(dpA, dpB, doris.CompareOptions{
+		IgnorePropertyPrefixes: []string{"dynamic_partition."},
+	}); r.HasDrift() {
+		t.Fatalf("expected IgnorePropertyPrefixes to suppress dynamic_partition diffs, got %+v", r.Findings)
+	}
+}
+
+func TestLintTableEvolution_ImmutableStorageProperties(t *testing.T) {
+	base := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.p (id VARCHAR(64) NOT NULL, x VARCHAR(16))
+UNIQUE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES (
+    "storage_vault_name" = "v1",
+    "compression" = "zstd",
+    "store_row_column" = "true",
+    "light_schema_change" = "true"
+);`)
+	mut := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.p (id VARCHAR(64) NOT NULL, x VARCHAR(16))
+UNIQUE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES (
+    "storage_vault_name" = "v2",
+    "compression" = "lz4f",
+    "store_row_column" = "false",
+    "light_schema_change" = "false"
+);`)
+	viols := doris.LintSchemaEvolution(base, mut, doris.LintOptions{})
+	if len(viols) < 4 {
+		t.Fatalf("expected at least 4 immutable property violations, got %d: %v", len(viols), viols)
+	}
+}

@@ -372,6 +372,13 @@ func FormatCreateTable(t *TableDef) string {
 		b.WriteByte(')')
 	}
 
+	if len(t.ClusterBy) > 0 {
+		b.WriteByte('\n')
+		b.WriteString("CLUSTER BY(")
+		b.WriteString(FormatIdentList(t.ClusterBy))
+		b.WriteByte(')')
+	}
+
 	if t.Comment != "" {
 		b.WriteByte('\n')
 		_, _ = fmt.Fprintf(&b, "COMMENT %q", t.Comment)

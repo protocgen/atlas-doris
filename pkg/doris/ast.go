@@ -228,21 +228,10 @@ func (idx *IndexDef) Equal(other *IndexDef) bool {
 	if idx.Name != other.Name ||
 		!stringSlicesEqual(idx.Columns, other.Columns) ||
 		!strings.EqualFold(idx.Using, other.Using) ||
-		idx.Comment != other.Comment ||
-		len(idx.Properties) != len(other.Properties) {
+		idx.Comment != other.Comment {
 		return false
 	}
-	pmA := propertiesToMap(idx.Properties)
-	pmB := propertiesToMap(other.Properties)
-	if len(pmA) != len(pmB) {
-		return false
-	}
-	for k, v := range pmA {
-		if vb, ok := pmB[k]; !ok || v != vb {
-			return false
-		}
-	}
-	return true
+	return normalizedIndexPropsEqual(idx.Using, idx.Properties, other.Properties)
 }
 
 // TableDef describes a parsed Apache Doris 4.x or Apache Iceberg table definition.
@@ -258,6 +247,7 @@ type TableDef struct {
 	Rollups      []*RollupDef
 	Engine       string
 	Key          *KeyClause
+	ClusterBy    []string
 	Comment      string
 	Partition    *PartitionClause
 	OrderBy      []string
@@ -310,7 +300,10 @@ func (t *TableDef) IsIcebergTable() bool {
 	if t == nil {
 		return false
 	}
-	cat := strings.ToLower(t.Catalog)
+	cat := strings.ToLower(strings.TrimSpace(t.Catalog))
+	if cat == "internal" && (t.Key != nil || t.Distribution != nil) {
+		return false
+	}
 	if cat == "azra_lake" || cat == "lake" || cat == "iceberg" {
 		return true
 	}
@@ -438,6 +431,7 @@ func (t *TableDef) Clone() *TableDef {
 		Rollups:      rollups,
 		Engine:       t.Engine,
 		Key:          t.Key.Clone(),
+		ClusterBy:    append([]string(nil), t.ClusterBy...),
 		Comment:      t.Comment,
 		Partition:    t.Partition.Clone(),
 		OrderBy:      append([]string(nil), t.OrderBy...),
@@ -865,6 +859,7 @@ const (
 	StmtAlterTableDropIndex           StatementKind = "ALTER_TABLE_DROP_INDEX"
 	StmtBuildIndex                    StatementKind = "BUILD_INDEX"
 	StmtAlterTableSetProperties       StatementKind = "ALTER_TABLE_SET_PROPERTIES"
+	StmtAlterTableModifyDistribution  StatementKind = "ALTER_TABLE_MODIFY_DISTRIBUTION"
 	StmtCreateOrReplaceView           StatementKind = "CREATE_OR_REPLACE_VIEW"
 	StmtDropView                      StatementKind = "DROP_VIEW"
 	StmtCreateMaterializedView        StatementKind = "CREATE_MATERIALIZED_VIEW"
@@ -890,6 +885,7 @@ type Statement struct {
 	// first. Callers that handle every added index use AddedIndexes.
 	Indexes       []*IndexDef
 	DropIndexName string
+	Distribution  *DistributionClause
 	Properties    []Property
 	Comment       string
 	ClearComment  bool
@@ -985,6 +981,13 @@ func (st Statement) SQL() string {
 				pairs[i] = fmt.Sprintf("%q = %q", p.Key, p.Value)
 			}
 			return fmt.Sprintf("ALTER TABLE %s SET (%s);", st.TargetTable, strings.Join(pairs, ", "))
+		}
+	case StmtAlterTableModifyDistribution:
+		if st.Distribution != nil {
+			if strings.EqualFold(st.Distribution.Kind, "RANDOM") {
+				return fmt.Sprintf("ALTER TABLE %s MODIFY DISTRIBUTION DISTRIBUTED BY RANDOM BUCKETS %s;", st.TargetTable, st.Distribution.Buckets)
+			}
+			return fmt.Sprintf("ALTER TABLE %s MODIFY DISTRIBUTION DISTRIBUTED BY HASH(%s) BUCKETS %s;", st.TargetTable, FormatIdentList(st.Distribution.Columns), st.Distribution.Buckets)
 		}
 	case StmtCreateOrReplaceView, StmtCreateMaterializedView:
 		if st.View != nil {

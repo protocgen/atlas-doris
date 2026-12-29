@@ -208,6 +208,74 @@ func lintTableKeyAndANN(t *TableDef, colByName map[string]*ColumnDef) []Violatio
 		}
 	}
 
+	if t.IsDorisInternalTable() {
+		if cp, ok := t.GetProperty("compaction_policy"); ok && strings.EqualFold(strings.TrimSpace(cp), "time_series") {
+			if t.Key != nil && t.Key.Kind != KeyDuplicate {
+				violations = append(violations, Violation{
+					Rule:      DORIS006_SAFE_TYPE_EVOLUTION,
+					TableName: tblName,
+					Message:   fmt.Sprintf(`"compaction_policy" = "time_series" is only supported on DUPLICATE KEY tables (found %s KEY)`, t.Key.Kind),
+				})
+			}
+		}
+		if dynEn, ok := t.GetProperty("dynamic_partition.enable"); ok && strings.EqualFold(strings.TrimSpace(dynEn), "true") {
+			if histRaw, hasHist := t.GetProperty("dynamic_partition.history_partition_num"); hasHist {
+				if histNum, err := strconv.Atoi(strings.TrimSpace(histRaw)); err == nil && histNum > 0 {
+					createHist, hasCreate := t.GetProperty("dynamic_partition.create_history_partition")
+					if !hasCreate || !strings.EqualFold(strings.TrimSpace(createHist), "true") {
+						violations = append(violations, Violation{
+							Rule:      DORIS008_CONFLICTING_PARTITION_POLICY,
+							TableName: tblName,
+							Message:   `"dynamic_partition.history_partition_num" > 0 requires "dynamic_partition.create_history_partition" = "true"`,
+						})
+					}
+				}
+			}
+		}
+		if ttlRaw, ok := t.GetProperty("file_cache_ttl_seconds"); ok {
+			const maxFileCacheTTL = int64(4611686018427387903)
+			if ttl, err := strconv.ParseInt(strings.TrimSpace(ttlRaw), 10, 64); err != nil || ttl < 0 || ttl > maxFileCacheTTL {
+				violations = append(violations, Violation{
+					Rule:      DORIS006_SAFE_TYPE_EVOLUTION,
+					TableName: tblName,
+					Message:   fmt.Sprintf(`"file_cache_ttl_seconds" must be an integer between 0 and %d (got %q)`, maxFileCacheTTL, ttlRaw),
+				})
+			}
+		}
+		if gcRaw, ok := t.GetProperty("group_commit_interval_ms"); ok {
+			if gc, err := strconv.ParseInt(strings.TrimSpace(gcRaw), 10, 64); err != nil || gc <= 0 {
+				violations = append(violations, Violation{
+					Rule:      DORIS006_SAFE_TYPE_EVOLUTION,
+					TableName: tblName,
+					Message:   fmt.Sprintf(`"group_commit_interval_ms" must be a positive integer (got %q)`, gcRaw),
+				})
+			}
+		}
+		if rsCols, ok := t.GetProperty("row_store_columns"); ok && strings.TrimSpace(rsCols) != "" {
+			if t.Key != nil && t.Key.Kind != KeyUnique {
+				violations = append(violations, Violation{
+					Rule:      DORIS006_SAFE_TYPE_EVOLUTION,
+					TableName: tblName,
+					Message:   fmt.Sprintf(`"row_store_columns" is only supported on UNIQUE KEY merge-on-write tables (found %s KEY)`, t.Key.Kind),
+				})
+			}
+			if mow, hasMoW := t.GetProperty("enable_unique_key_merge_on_write"); hasMoW && strings.EqualFold(strings.TrimSpace(mow), "false") {
+				violations = append(violations, Violation{
+					Rule:      DORIS006_SAFE_TYPE_EVOLUTION,
+					TableName: tblName,
+					Message:   `"row_store_columns" is only supported when "enable_unique_key_merge_on_write" is enabled`,
+				})
+			}
+			if src, hasSRC := t.GetProperty("store_row_column"); hasSRC && strings.EqualFold(strings.TrimSpace(src), "false") {
+				violations = append(violations, Violation{
+					Rule:      DORIS006_SAFE_TYPE_EVOLUTION,
+					TableName: tblName,
+					Message:   `"row_store_columns" cannot be combined with "store_row_column" = "false"`,
+				})
+			}
+		}
+	}
+
 	for _, idx := range t.Indexes {
 		usingUpper := strings.ToUpper(strings.TrimSpace(idx.Using))
 		if usingUpper != "ANN" {
@@ -319,8 +387,8 @@ func LintTableEvolution(before, after *TableDef, opts LintOptions) []Violation {
 	}
 
 	// DORIS002_IMMUTABLE_SEQUENCE: Block mutating "function_column.sequence_col" or "enable_unique_key_merge_on_write".
-	beforeSeq := strings.TrimSpace(before.SequenceCol())
-	afterSeq := strings.TrimSpace(after.SequenceCol())
+	beforeSeq := strings.ToLower(strings.Trim(strings.TrimSpace(before.SequenceCol()), "`"))
+	afterSeq := strings.ToLower(strings.Trim(strings.TrimSpace(after.SequenceCol()), "`"))
 	if beforeSeq != afterSeq {
 		seqCol := afterSeq
 		if seqCol == "" {
@@ -333,17 +401,19 @@ func LintTableEvolution(before, after *TableDef, opts LintOptions) []Violation {
 			Message:    fmt.Sprintf("function_column.sequence_col cannot be mutated on existing table (before=%q, after=%q)", beforeSeq, afterSeq),
 		})
 	}
-	beforeMoW, hasBeforeMoW := before.GetProperty("enable_unique_key_merge_on_write")
-	afterMoW, hasAfterMoW := after.GetProperty("enable_unique_key_merge_on_write")
-	if hasBeforeMoW && hasAfterMoW && !strings.EqualFold(strings.TrimSpace(beforeMoW), strings.TrimSpace(afterMoW)) {
-		violations = append(violations, Violation{
-			Rule:      DORIS002_IMMUTABLE_SEQUENCE,
-			TableName: tblName,
-			Message:   fmt.Sprintf("enable_unique_key_merge_on_write cannot be mutated on existing table (before=%q, after=%q)", beforeMoW, afterMoW),
-		})
+	if (before.Key != nil && before.Key.Kind == KeyUnique) || (after.Key != nil && after.Key.Kind == KeyUnique) {
+		beforeMoW := normalizeEffectiveMoW(before)
+		afterMoW := normalizeEffectiveMoW(after)
+		if beforeMoW != afterMoW {
+			violations = append(violations, Violation{
+				Rule:      DORIS002_IMMUTABLE_SEQUENCE,
+				TableName: tblName,
+				Message:   fmt.Sprintf("enable_unique_key_merge_on_write cannot be mutated on existing table (before=%q, after=%q)", beforeMoW, afterMoW),
+			})
+		}
 	}
 
-	// DORIS003_IMMUTABLE_DISTRIBUTION: Block mutating DISTRIBUTED BY HASH columns or PARTITION BY clause.
+	// DORIS003_IMMUTABLE_DISTRIBUTION: Block mutating DISTRIBUTED BY HASH columns, BUCKETS, or PARTITION BY clause.
 	// Online ALTER TABLE ... SET ("colocate_with" = "...") is supported by Apache Doris when hash distribution is unchanged.
 	if !distributionHashEqual(before.Distribution, after.Distribution) {
 		distCol := ""
@@ -356,7 +426,7 @@ func LintTableEvolution(before, after *TableDef, opts LintOptions) []Violation {
 			Rule:       DORIS003_IMMUTABLE_DISTRIBUTION,
 			TableName:  tblName,
 			ColumnName: distCol,
-			Message:    fmt.Sprintf("DISTRIBUTED BY HASH columns cannot be mutated on existing table (before=%v, after=%v)", distCols(before.Distribution), distCols(after.Distribution)),
+			Message:    fmt.Sprintf("DISTRIBUTED BY clause cannot be mutated on existing table (before=%s, after=%s)", formatDistDebug(before.Distribution), formatDistDebug(after.Distribution)),
 		})
 	}
 	if !partitionStrategyEqual(before.Partition, after.Partition) {
@@ -365,6 +435,44 @@ func LintTableEvolution(before, after *TableDef, opts LintOptions) []Violation {
 			TableName: tblName,
 			Message:   "PARTITION BY clause cannot be mutated on existing table",
 		})
+	}
+	if before.IsDorisInternalTable() && after.IsDorisInternalTable() {
+		beforeRS := normalizeRowStoreConfig(before.PropertyMap())
+		afterRS := normalizeRowStoreConfig(after.PropertyMap())
+		if beforeRS != afterRS {
+			violations = append(violations, Violation{
+				Rule:      DORIS003_IMMUTABLE_DISTRIBUTION,
+				TableName: tblName,
+				Message:   fmt.Sprintf("store_row_column / row_store_columns cannot be mutated on existing table (before=%s, after=%s)", beforeRS, afterRS),
+			})
+		}
+		beforeLSC := normalizeEffectiveLightSchemaChange(before.PropertyMap())
+		afterLSC := normalizeEffectiveLightSchemaChange(after.PropertyMap())
+		if beforeLSC != afterLSC {
+			violations = append(violations, Violation{
+				Rule:      DORIS003_IMMUTABLE_DISTRIBUTION,
+				TableName: tblName,
+				Message:   fmt.Sprintf("light_schema_change cannot be mutated on existing table (before=%q, after=%q)", beforeLSC, afterLSC),
+			})
+		}
+		if bc, hasB := before.GetProperty("compression"); hasB {
+			if ac, hasA := after.GetProperty("compression"); hasA && !strings.EqualFold(strings.TrimSpace(bc), strings.TrimSpace(ac)) {
+				violations = append(violations, Violation{
+					Rule:      DORIS003_IMMUTABLE_DISTRIBUTION,
+					TableName: tblName,
+					Message:   fmt.Sprintf("compression cannot be mutated on existing table (before=%q, after=%q)", bc, ac),
+				})
+			}
+		}
+		if bv, hasB := before.GetProperty("storage_vault_name"); hasB {
+			if av, hasA := after.GetProperty("storage_vault_name"); hasA && strings.TrimSpace(bv) != strings.TrimSpace(av) {
+				violations = append(violations, Violation{
+					Rule:      DORIS003_IMMUTABLE_DISTRIBUTION,
+					TableName: tblName,
+					Message:   fmt.Sprintf("storage_vault_name cannot be mutated on existing table (before=%q, after=%q)", bv, av),
+				})
+			}
+		}
 	}
 
 	beforeColByName := make(map[string]*ColumnDef, len(before.Columns))
@@ -696,13 +804,13 @@ func partitionStrategyEqual(a, b *PartitionClause) bool {
 	}
 	if a.Auto != b.Auto ||
 		!strings.EqualFold(a.Kind, b.Kind) ||
-		!stringSlicesEqual(a.Columns, b.Columns) ||
-		strings.TrimSpace(a.RawExpr) != strings.TrimSpace(b.RawExpr) {
+		!stringSlicesEqualCI(a.Columns, b.Columns) ||
+		normalizePartitionExpr(a.RawExpr) != normalizePartitionExpr(b.RawExpr) {
 		return false
 	}
 	rawA := strings.TrimSpace(a.PartitionsRaw)
 	rawB := strings.TrimSpace(b.PartitionsRaw)
-	if rawA != "" && rawA != "()" && rawB != "" && rawB != "()" {
+	if !a.Auto && rawA != "" && rawA != "()" && rawB != "" && rawB != "()" {
 		return rawA == rawB
 	}
 	return true
@@ -839,12 +947,17 @@ func distributionHashEqual(a, b *DistributionClause) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return strings.EqualFold(a.Kind, b.Kind) && stringSlicesEqual(a.Columns, b.Columns)
+	return strings.EqualFold(a.Kind, b.Kind) &&
+		stringSlicesEqualCI(a.Columns, b.Columns) &&
+		normalizeBucketSpec(a.Buckets) == normalizeBucketSpec(b.Buckets)
 }
 
-func distCols(d *DistributionClause) []string {
+func formatDistDebug(d *DistributionClause) string {
 	if d == nil {
-		return nil
+		return "<none>"
 	}
-	return d.Columns
+	if strings.EqualFold(d.Kind, "RANDOM") {
+		return fmt.Sprintf("RANDOM BUCKETS %s", d.Buckets)
+	}
+	return fmt.Sprintf("%s(%s) BUCKETS %s", strings.ToUpper(d.Kind), strings.Join(d.Columns, ","), d.Buckets)
 }

@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -17,7 +18,7 @@ import (
 )
 
 // Version is the semantic version reported by atlas-doris.
-var Version = "v0.3.1"
+var Version = "v0.6.0"
 
 var exitFunc = os.Exit
 
@@ -365,7 +366,7 @@ func runMigrateApply(ctx context.Context, args []string, stdout, stderr io.Write
 
 func runSchema(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		_, _ = fmt.Fprintln(stderr, "schema subcommand required: inspect | diff | parity")
+		_, _ = fmt.Fprintln(stderr, "schema subcommand required: inspect | diff | drift | parity")
 		return 1
 	}
 	sub := args[0]
@@ -376,6 +377,8 @@ func runSchema(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return runSchemaInspect(ctx, rest, stdout, stderr)
 	case "diff":
 		return runSchemaDiff(ctx, rest, stdout, stderr)
+	case "drift":
+		return runSchemaDrift(ctx, rest, stdout, stderr)
 	case "parity":
 		return runSchemaParity(ctx, rest, stdout, stderr)
 	default:
@@ -479,6 +482,125 @@ func runSchemaDiff(ctx context.Context, args []string, stdout, stderr io.Writer)
 		return 0
 	}
 	_, _ = fmt.Fprint(stdout, doris.FormatStatements(stmts))
+	return 0
+}
+
+func runSchemaDrift(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("schema drift", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var target, format, failOn, pluginPath string
+	var ignoreExtra, ignoreMissing, ignoreColumns, ignoreComments, ignoreColOrder bool
+	var ignoreBuckets, ignoreIdxNames, normDefaults, normIcebergCat bool
+	var expectedURLs, actualURLs, includes, ignoreIdxTypes, ignoreProps, ignorePropPrefixes multiStringFlag
+
+	fs.Var(&expectedURLs, "expected", "expected schema URL or path (repeatable)")
+	fs.Var(&actualURLs, "actual", "actual schema URL or path (repeatable)")
+	fs.StringVar(&target, "target", "", "target filter: all | doris | iceberg")
+	fs.StringVar(&format, "format", "text", "output format: text | json")
+	fs.StringVar(&failOn, "fail-on", "any", "minimum severity causing exit code 2: any | info | mutable | breaking")
+	fs.StringVar(&pluginPath, "plugin", "", "path to protoc-gen-proto2type binary")
+	fs.BoolVar(&ignoreExtra, "ignore-extra-tables", false, "ignore tables present in actual but absent from expected")
+	fs.BoolVar(&ignoreMissing, "ignore-missing-tables", false, "ignore tables present in expected but absent from actual")
+	fs.BoolVar(&ignoreColumns, "ignore-columns", false, "skip column-level comparison")
+	fs.BoolVar(&ignoreComments, "ignore-comments", false, "ignore table, column, and index comments")
+	fs.BoolVar(&ignoreColOrder, "ignore-column-order", false, "ignore shared column ordering differences")
+	fs.BoolVar(&ignoreBuckets, "ignore-buckets", false, "ignore BUCKETS differences")
+	fs.BoolVar(&ignoreIdxNames, "ignore-index-names", false, "match single-column indexes semantically regardless of name")
+	fs.BoolVar(&normDefaults, "normalize-doris-defaults", false, "treat Doris 4.2 default property values as equivalent to omitted")
+	fs.BoolVar(&normIcebergCat, "normalize-iceberg-catalog", false, "treat different Iceberg catalog names as equivalent when pairing")
+	fs.Var(&ignoreIdxTypes, "ignore-index-type", "secondary index type to ignore (repeatable, e.g. NGRAM_BF)")
+	fs.Var(&ignoreProps, "ignore-property", "table property key to ignore (repeatable)")
+	fs.Var(&ignorePropPrefixes, "ignore-property-prefix", "table property prefix to ignore (repeatable)")
+	fs.Var(&includes, "include", "proto include directory (repeatable)")
+
+	boolFlags := map[string]bool{
+		"--ignore-extra-tables":       true,
+		"--ignore-missing-tables":     true,
+		"--ignore-columns":            true,
+		"--ignore-comments":           true,
+		"--ignore-column-order":       true,
+		"--ignore-buckets":            true,
+		"--ignore-index-names":        true,
+		"--normalize-doris-defaults":  true,
+		"--normalize-iceberg-catalog": true,
+	}
+	if err := fs.Parse(reorderFlagsFirst(args, boolFlags)); err != nil {
+		return 1
+	}
+	if len(expectedURLs) == 0 || len(actualURLs) == 0 {
+		_, _ = fmt.Fprintln(stderr, "schema drift requires --expected and --actual")
+		return 1
+	}
+	formatLower := strings.ToLower(strings.TrimSpace(format))
+	if formatLower != "text" && formatLower != "json" {
+		_, _ = fmt.Fprintf(stderr, "unsupported --format %q (expected text or json)\n", format)
+		return 1
+	}
+	var minSeverity doris.DriftSeverity
+	switch strings.ToLower(strings.TrimSpace(failOn)) {
+	case "", "any", "info":
+		minSeverity = doris.DriftInfo
+	case "mutable":
+		minSeverity = doris.DriftMutable
+	case "breaking":
+		minSeverity = doris.DriftBreaking
+	default:
+		_, _ = fmt.Fprintf(stderr, "unsupported --fail-on %q (expected any, info, mutable, or breaking)\n", failOn)
+		return 1
+	}
+
+	targetFilter := external.TargetFilter(strings.ToLower(strings.TrimSpace(target)))
+	loadOpts := external.LoadOptions{
+		Target:        targetFilter,
+		ProtoIncludes: includes,
+		PluginPath:    pluginPath,
+	}
+	expectedSchema, err := external.LoadSchemas(ctx, expectedURLs, loadOpts)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "load --expected schema: %v\n", err)
+		return 1
+	}
+	actualSchema, err := external.LoadSchemas(ctx, actualURLs, loadOpts)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "load --actual schema: %v\n", err)
+		return 1
+	}
+
+	report := doris.CompareSchemas(expectedSchema, actualSchema, doris.CompareOptions{
+		Target:                  strings.ToLower(strings.TrimSpace(target)),
+		IgnoreExtraTables:       ignoreExtra,
+		IgnoreMissingTables:     ignoreMissing,
+		IgnoreColumns:           ignoreColumns,
+		IgnoreComments:          ignoreComments,
+		IgnoreColumnOrder:       ignoreColOrder,
+		IgnoreBuckets:           ignoreBuckets,
+		IgnoreIndexNames:        ignoreIdxNames,
+		IgnoreIndexTypes:        ignoreIdxTypes,
+		IgnoreProperties:        ignoreProps,
+		IgnorePropertyPrefixes:  ignorePropPrefixes,
+		NormalizeDorisDefaults:  normDefaults,
+		NormalizeIcebergCatalog: normIcebergCat,
+	})
+
+	if formatLower == "json" {
+		data, err := json.MarshalIndent(report, "", "  ")
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "encode drift report: %v\n", err)
+			return 1
+		}
+		_, _ = fmt.Fprintln(stdout, string(data))
+	} else if !report.HasDrift() {
+		_, _ = fmt.Fprintf(stdout, "schemas in sync (%d table(s) compared)\n", report.TablesCompared)
+	} else {
+		for _, f := range report.Findings {
+			_, _ = fmt.Fprintln(stdout, f.String())
+		}
+		_, _ = fmt.Fprintf(stdout, "schema drift detected: %d finding(s) across %d table(s)\n", len(report.Findings), report.TablesCompared)
+	}
+
+	if report.HasSeverity(minSeverity) {
+		return 2
+	}
 	return 0
 }
 
@@ -1037,6 +1159,7 @@ Usage:
   atlas-doris migrate apply --dir file://... --url doris://... [--var K=V] [--dry-run] [--chain-scope ...] [--non-blocking]
   atlas-doris schema inspect --url file://... [--format sql|hcl]
   atlas-doris schema diff --from file://... [--from ...] --to file://... [--to ...]
+  atlas-doris schema drift --expected file://... --actual file://... [--target doris|iceberg|all] [--format text|json]
   atlas-doris schema parity [--dir ... | --doris ... --iceberg ...]
   atlas-doris external-schema [--sql-dir ... | --sql-file ... | --hcl-dir ... | --hcl-file ... | --proto ...]
   atlas-doris version

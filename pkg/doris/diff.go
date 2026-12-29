@@ -1,6 +1,7 @@
 package doris
 
 import (
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -271,9 +272,27 @@ func diffTable(current, desired *TableDef, opts DiffOptions) []Statement {
 	}
 
 	// 4. Changed mutable table properties.
+	// dynamic_partition.* properties are batched into a single ALTER TABLE ... SET (...)
+	// statement because Doris FE validates them atomically.
+	// replication_num / replication_allocation are gated off in Cloud mode (storage_vault_name set).
 	curProps := current.PropertyMap()
+	isCloudTable := strings.TrimSpace(curProps["storage_vault_name"]) != "" ||
+		strings.TrimSpace(desired.PropertyMap()["storage_vault_name"]) != ""
+	var dynBatch []Property
 	for _, dp := range desired.Properties {
 		if !isMutableTableProperty(dp.Key) {
+			continue
+		}
+		if isCloudTable && (dp.Key == "replication_num" || dp.Key == "replication_allocation") {
+			continue
+		}
+		if dp.Key == "compaction_policy" && (desired.Key == nil || desired.Key.Kind != KeyDuplicate) {
+			continue
+		}
+		if strings.HasPrefix(dp.Key, "dynamic_partition.") {
+			if !tablePropertyMatches(curProps, dp.Key, dp.Value) {
+				dynBatch = append(dynBatch, Property{Key: dp.Key, Value: dp.Value})
+			}
 			continue
 		}
 		if tablePropertyMatches(curProps, dp.Key, dp.Value) {
@@ -283,6 +302,14 @@ func diffTable(current, desired *TableDef, opts DiffOptions) []Statement {
 			Kind:        StmtAlterTableSetProperties,
 			TargetTable: targetName,
 			Properties:  []Property{{Key: dp.Key, Value: dp.Value}},
+		})
+	}
+	if len(dynBatch) > 0 {
+		sort.Slice(dynBatch, func(i, j int) bool { return dynBatch[i].Key < dynBatch[j].Key })
+		stmts = append(stmts, Statement{
+			Kind:        StmtAlterTableSetProperties,
+			TargetTable: targetName,
+			Properties:  dynBatch,
 		})
 	}
 	// If current belongs to a colocate group and desired omits colocate_with,
@@ -362,17 +389,51 @@ func schemaHasDatabaseObjects(s *Schema, db *DatabaseDef) bool {
 }
 
 func tablePropertyMatches(curProps map[string]string, key, desiredVal string) bool {
-	if key == "colocate_with" {
+	switch key {
+	case "colocate_with":
 		return strings.TrimSpace(curProps[key]) == strings.TrimSpace(desiredVal)
+	case "bloom_filter_columns":
+		return normalizeBloomFilterColumns(curProps[key]) == normalizeBloomFilterColumns(desiredVal)
+	case "compaction_policy":
+		return normalizeCompactionPolicy(curProps[key]) == normalizeCompactionPolicy(desiredVal)
+	case "file_cache_ttl_seconds":
+		return normalizeFileCacheTTL(curProps[key]) == normalizeFileCacheTTL(desiredVal)
+	case "enable_single_replica_compaction",
+		"dynamic_partition.enable",
+		"dynamic_partition.create_history_partition":
+		return normalizeBoolPropertyDefaultFalse(curProps[key]) == normalizeBoolPropertyDefaultFalse(desiredVal)
+	case "dynamic_partition.time_unit":
+		curVal, curExists := curProps[key]
+		if !curExists {
+			return false
+		}
+		return strings.EqualFold(strings.TrimSpace(curVal), strings.TrimSpace(desiredVal))
+	case "dynamic_partition.start":
+		curVal := strings.TrimSpace(curProps[key])
+		if curVal == "" {
+			curVal = "-2147483648"
+		}
+		desVal := strings.TrimSpace(desiredVal)
+		if desVal == "" {
+			desVal = "-2147483648"
+		}
+		return curVal == desVal
 	}
 	if curVal, exists := curProps[key]; exists {
 		return curVal == desiredVal
 	}
 	// Live Doris SHOW CREATE TABLE renders "replication_num" = "N" as
-	// "replication_allocation" = "tag.location.default: N".
+	// "replication_allocation" = "tag.location.default: N" (and vice versa).
 	if key == "replication_num" {
 		if alloc, ok := curProps["replication_allocation"]; ok {
 			if count, ok := replicationCountFromAllocation(alloc); ok && count == strings.TrimSpace(desiredVal) {
+				return true
+			}
+		}
+	}
+	if key == "replication_allocation" {
+		if repNum, ok := curProps["replication_num"]; ok {
+			if count, ok := replicationCountFromAllocation(desiredVal); ok && count == strings.TrimSpace(repNum) {
 				return true
 			}
 		}
@@ -503,17 +564,7 @@ func singleColumnIndexesSemanticallyEqual(a, b *IndexDef) bool {
 	if normalizeIndexUsing(a.Using) != normalizeIndexUsing(b.Using) {
 		return false
 	}
-	propsA := normalizeIndexProperties(a.Properties)
-	propsB := normalizeIndexProperties(b.Properties)
-	if len(propsA) != len(propsB) {
-		return false
-	}
-	for k, v := range propsA {
-		if vb, ok := propsB[k]; !ok || v != vb {
-			return false
-		}
-	}
-	return true
+	return normalizedIndexPropsEqual(a.Using, a.Properties, b.Properties)
 }
 
 func normalizeIndexColumnName(col string) string {
@@ -528,26 +579,21 @@ func normalizeIndexUsing(using string) string {
 	return u
 }
 
-func normalizeIndexProperties(props []Property) map[string]string {
-	out := make(map[string]string, len(props))
-	for _, p := range props {
-		out[strings.ToLower(strings.TrimSpace(p.Key))] = strings.TrimSpace(p.Value)
-	}
-	return out
-}
-
 func isMutableTableProperty(key string) bool {
 	switch key {
 	case "colocate_with",
+		"compaction_policy",
 		"file_cache_ttl_seconds",
 		"group_commit_interval_ms",
 		"bloom_filter_columns",
 		"compression_codec",
 		"replication_num",
+		"replication_allocation",
 		"enable_single_replica_compaction":
 		return true
 	}
-	return strings.HasPrefix(key, "write.parquet.")
+	return strings.HasPrefix(key, "write.parquet.") ||
+		strings.HasPrefix(key, "dynamic_partition.")
 }
 
 func diffPlatformObjects(current, desired []*PlatformObject) []Statement {

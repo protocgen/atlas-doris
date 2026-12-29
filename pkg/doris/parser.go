@@ -269,6 +269,17 @@ func ApplyStatement(s *Schema, st Statement) error {
 		}
 		return nil
 
+	case StmtAlterTableModifyDistribution:
+		tbl, ok := s.TableByName(st.TargetTable)
+		if !ok {
+			return fmt.Errorf("ALTER TABLE MODIFY DISTRIBUTION target %q does not exist", st.TargetTable)
+		}
+		if st.Distribution == nil {
+			return fmt.Errorf("ALTER TABLE MODIFY DISTRIBUTION has nil DistributionClause")
+		}
+		tbl.Distribution = st.Distribution.Clone()
+		return nil
+
 	case StmtCreateOrReplaceView:
 		if st.View == nil {
 			return fmt.Errorf("CREATE VIEW statement has nil ViewDef")
@@ -1153,15 +1164,34 @@ func parseAlterTable(stmt string) (Statement, error) {
 		}, nil
 	}
 
+	if after := consumePhraseCI(afterTbl, "MODIFY", "DISTRIBUTION"); after != afterTbl {
+		dist, rem, err := parseDistributionClause(strings.TrimSpace(after))
+		if err != nil {
+			return Statement{}, fmt.Errorf("ALTER TABLE %s MODIFY DISTRIBUTION: %w", targetTable, err)
+		}
+		if trailing := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rem), ";")); trailing != "" {
+			return Statement{}, fmt.Errorf("ALTER TABLE %s MODIFY DISTRIBUTION: unexpected trailing tokens %q", targetTable, trailing)
+		}
+		return Statement{
+			Kind:         StmtAlterTableModifyDistribution,
+			TargetTable:  targetTable,
+			Distribution: dist,
+			RawSQL:       stmt,
+		}, nil
+	}
+
 	if after := consumeKeywordCI(afterTbl, "SET"); after != afterTbl {
 		after = strings.TrimSpace(after)
 		openIdx := strings.IndexByte(after, '(')
 		if openIdx != 0 {
 			return Statement{}, fmt.Errorf("ALTER TABLE %s SET: expected '('", targetTable)
 		}
-		inside, _, ok := extractBalancedParens(after, 0)
+		inside, afterIdx, ok := extractBalancedParens(after, 0)
 		if !ok {
 			return Statement{}, fmt.Errorf("ALTER TABLE %s SET: unbalanced parentheses", targetTable)
+		}
+		if trailing := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(after[afterIdx:]), ";")); trailing != "" {
+			return Statement{}, fmt.Errorf("ALTER TABLE %s SET: unexpected trailing tokens %q", targetTable, trailing)
 		}
 		props, err := parsePropertiesBody(inside)
 		if err != nil {
@@ -1466,6 +1496,25 @@ func parseCreateTableTail(tbl *TableDef, tail string) error {
 			continue
 		}
 
+		// CLUSTER BY (...)
+		if after := consumePhraseCI(rest, "CLUSTER", "BY"); after != rest {
+			after = strings.TrimSpace(after)
+			if !strings.HasPrefix(after, "(") {
+				return fmt.Errorf("expected '(' after CLUSTER BY")
+			}
+			inside, afterIdx, ok := extractBalancedParens(after, 0)
+			if !ok {
+				return fmt.Errorf("unbalanced parentheses in CLUSTER BY")
+			}
+			cols := parseIdentList(inside)
+			if len(cols) == 0 {
+				return fmt.Errorf("empty column list in CLUSTER BY")
+			}
+			tbl.ClusterBy = cols
+			rest = strings.TrimSpace(after[afterIdx:])
+			continue
+		}
+
 		// COMMENT "..."
 		if after := consumeKeywordCI(rest, "COMMENT"); after != rest {
 			val, rem, err := consumeQuotedOrToken(after)
@@ -1550,55 +1599,14 @@ func parseCreateTableTail(tbl *TableDef, tail string) error {
 		}
 
 		// DISTRIBUTED BY HASH(...) BUCKETS ... or DISTRIBUTED BY RANDOM BUCKETS ...
-		if after := consumePhraseCI(rest, "DISTRIBUTED", "BY"); after != rest {
-			after = strings.TrimSpace(after)
-			if afterHash := consumeKeywordCI(after, "HASH"); afterHash != after {
-				afterHash = strings.TrimSpace(afterHash)
-				if !strings.HasPrefix(afterHash, "(") {
-					return fmt.Errorf("expected '(' after DISTRIBUTED BY HASH")
-				}
-				inside, afterIdx, ok := extractBalancedParens(afterHash, 0)
-				if !ok {
-					return fmt.Errorf("unbalanced parentheses in DISTRIBUTED BY HASH")
-				}
-				cols := parseIdentList(inside)
-				rem := strings.TrimSpace(afterHash[afterIdx:])
-				buckets := "AUTO"
-				if afterBuckets := consumeKeywordCI(rem, "BUCKETS"); afterBuckets != rem {
-					bTok, remAfterB := nextToken(afterBuckets)
-					if bTok == "" {
-						return fmt.Errorf("missing bucket count after BUCKETS")
-					}
-					buckets = bTok
-					rem = strings.TrimSpace(remAfterB)
-				}
-				tbl.Distribution = &DistributionClause{
-					Kind:    "HASH",
-					Columns: cols,
-					Buckets: buckets,
-				}
-				rest = rem
-				continue
+		if consumePhraseCI(rest, "DISTRIBUTED", "BY") != rest {
+			dist, rem, err := parseDistributionClause(rest)
+			if err != nil {
+				return err
 			}
-			if afterRand := consumeKeywordCI(after, "RANDOM"); afterRand != after {
-				rem := strings.TrimSpace(afterRand)
-				buckets := "AUTO"
-				if afterBuckets := consumeKeywordCI(rem, "BUCKETS"); afterBuckets != rem {
-					bTok, remAfterB := nextToken(afterBuckets)
-					if bTok == "" {
-						return fmt.Errorf("missing bucket count after BUCKETS")
-					}
-					buckets = bTok
-					rem = strings.TrimSpace(remAfterB)
-				}
-				tbl.Distribution = &DistributionClause{
-					Kind:    "RANDOM",
-					Buckets: buckets,
-				}
-				rest = rem
-				continue
-			}
-			return fmt.Errorf("unsupported DISTRIBUTED BY clause: %q", after)
+			tbl.Distribution = dist
+			rest = rem
+			continue
 		}
 
 		// ROLLUP (r1 (c1, c2), r2 (c1))
@@ -1662,6 +1670,57 @@ func parseCreateTableTail(tbl *TableDef, tail string) error {
 		return fmt.Errorf("unexpected clause in CREATE TABLE tail: %q", truncateForError(rest, 60))
 	}
 	return nil
+}
+
+func parseDistributionClause(s string) (*DistributionClause, string, error) {
+	after := consumePhraseCI(strings.TrimSpace(s), "DISTRIBUTED", "BY")
+	if after == strings.TrimSpace(s) {
+		return nil, s, fmt.Errorf("expected DISTRIBUTED BY clause: %q", s)
+	}
+	after = strings.TrimSpace(after)
+	if afterHash := consumeKeywordCI(after, "HASH"); afterHash != after {
+		afterHash = strings.TrimSpace(afterHash)
+		if !strings.HasPrefix(afterHash, "(") {
+			return nil, s, fmt.Errorf("expected '(' after DISTRIBUTED BY HASH")
+		}
+		inside, afterIdx, ok := extractBalancedParens(afterHash, 0)
+		if !ok {
+			return nil, s, fmt.Errorf("unbalanced parentheses in DISTRIBUTED BY HASH")
+		}
+		cols := parseIdentList(inside)
+		rem := strings.TrimSpace(afterHash[afterIdx:])
+		buckets := "AUTO"
+		if afterBuckets := consumeKeywordCI(rem, "BUCKETS"); afterBuckets != rem {
+			bTok, remAfterB := nextToken(afterBuckets)
+			if bTok == "" {
+				return nil, s, fmt.Errorf("missing bucket count after BUCKETS")
+			}
+			buckets = bTok
+			rem = strings.TrimSpace(remAfterB)
+		}
+		return &DistributionClause{
+			Kind:    "HASH",
+			Columns: cols,
+			Buckets: buckets,
+		}, rem, nil
+	}
+	if afterRand := consumeKeywordCI(after, "RANDOM"); afterRand != after {
+		rem := strings.TrimSpace(afterRand)
+		buckets := "AUTO"
+		if afterBuckets := consumeKeywordCI(rem, "BUCKETS"); afterBuckets != rem {
+			bTok, remAfterB := nextToken(afterBuckets)
+			if bTok == "" {
+				return nil, s, fmt.Errorf("missing bucket count after BUCKETS")
+			}
+			buckets = bTok
+			rem = strings.TrimSpace(remAfterB)
+		}
+		return &DistributionClause{
+			Kind:    "RANDOM",
+			Buckets: buckets,
+		}, rem, nil
+	}
+	return nil, s, fmt.Errorf("unsupported DISTRIBUTED BY clause: %q", after)
 }
 
 func consumeKeyClausePrefix(s string) (KeyKind, string, bool) {

@@ -980,9 +980,10 @@ func TestReorderFlagsFirst_PreservesTerminator(t *testing.T) {
 func TestCLI_Stage1B_RepeatableToAndV030(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. Version must report v0.3.1
-	if out, errOut, code := runCLI(ctx, "version"); code != 0 || strings.TrimSpace(out) != "atlas-doris v0.3.1" {
-		t.Fatalf("expected 'atlas-doris v0.3.1', got out=%q err=%q code=%d", out, errOut, code)
+	// 1. Version must report Version
+	wantVersion := "atlas-doris " + Version
+	if out, errOut, code := runCLI(ctx, "version"); code != 0 || strings.TrimSpace(out) != wantVersion {
+		t.Fatalf("expected %q, got out=%q err=%q code=%d", wantVersion, out, errOut, code)
 	}
 
 	tmpDir := t.TempDir()
@@ -1270,5 +1271,88 @@ PARTITION BY LIST (months(event_month), day(bogus_col)) ();`)
 	unresJoined := strings.Join(unresM, "\n")
 	if !strings.Contains(unresJoined, "unresolved") || !strings.Contains(unresJoined, "bogus_col") {
 		t.Errorf("expected unresolved partition column error mentioning bogus_col, got: %v", unresM)
+	}
+}
+
+func TestCLI_SchemaDrift(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	expFile := filepath.Join(tmpDir, "expected_doris.sql")
+	actSame := filepath.Join(tmpDir, "actual_same_doris.sql")
+	actDrift := filepath.Join(tmpDir, "actual_drift_doris.sql")
+
+	expSQL := `CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.patients (
+    patient_id VARCHAR(64) NOT NULL,
+    mrn VARCHAR(64) NOT NULL,
+    INDEX idx_a (mrn) USING INVERTED
+)
+UNIQUE KEY(patient_id)
+DISTRIBUTED BY HASH(patient_id) BUCKETS ${TENANT_BUCKETS}
+PROPERTIES (
+    "enable_unique_key_merge_on_write" = "true",
+    "bloom_filter_columns" = "mrn, patient_id",
+    "group_commit_interval_ms" = "2000"
+);`
+	sameSQL := `CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.patients (
+    patient_id VARCHAR(64) NOT NULL,
+    mrn VARCHAR(64) NOT NULL,
+    INDEX idx_b (mrn) USING INVERTED
+)
+UNIQUE KEY(patient_id)
+DISTRIBUTED BY HASH(patient_id) BUCKETS ${TENANT_BUCKETS}
+PROPERTIES (
+    "bloom_filter_columns" = "patient_id,mrn",
+    "group_commit_interval_ms" = "2000"
+);
+CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.sql_only (id VARCHAR(64) NOT NULL) UNIQUE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1;`
+	driftSQL := `CREATE TABLE IF NOT EXISTS internal.tenant_${TENANT_SLUG}.patients (
+    patient_id VARCHAR(64) NOT NULL,
+    mrn VARCHAR(64) NOT NULL,
+    INDEX idx_b (mrn) USING INVERTED
+)
+UNIQUE KEY(patient_id)
+DISTRIBUTED BY HASH(patient_id) BUCKETS ${TENANT_SMALL_BUCKETS}
+PROPERTIES (
+    "group_commit_interval_ms" = "5000"
+);`
+	for path, body := range map[string]string{expFile: expSQL, actSame: sameSQL, actDrift: driftSQL} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+
+	// Synced => exit 0
+	out, errOut, code := runCLI(ctx, "schema", "drift",
+		"--expected", "file://"+expFile,
+		"--actual", "file://"+actSame,
+		"--target", "doris",
+		"--ignore-extra-tables",
+		"--ignore-columns",
+		"--ignore-comments",
+		"--ignore-index-names",
+		"--normalize-doris-defaults",
+	)
+	if code != 0 || !strings.Contains(out, "schemas in sync") {
+		t.Fatalf("expected exit 0 synced, got code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Drift => exit 2 (JSON)
+	out, errOut, code = runCLI(ctx, "schema", "drift",
+		"--expected", "file://"+expFile,
+		"--actual", "file://"+actDrift,
+		"--target", "doris",
+		"--format", "json",
+		"--ignore-columns",
+		"--ignore-comments",
+		"--ignore-index-names",
+		"--normalize-doris-defaults",
+	)
+	if code != 2 || !strings.Contains(out, `"buckets_changed"`) || !strings.Contains(out, `"group_commit_interval_ms"`) {
+		t.Fatalf("expected exit 2 with buckets and group_commit drift, got code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Missing required flags => exit 1
+	if _, _, code := runCLI(ctx, "schema", "drift", "--expected", "file://"+expFile); code != 1 {
+		t.Fatalf("expected exit 1 for missing --actual, got %d", code)
 	}
 }

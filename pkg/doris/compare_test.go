@@ -892,12 +892,12 @@ PROPERTIES ("enable_unique_key_merge_on_write" = "true");`)
 		viols := doris.LintSchemaEvolution(base, dropped, doris.LintOptions{AllowDestructive: true})
 		var sawDropRule bool
 		for _, v := range viols {
-			if v.Rule == doris.DORIS001_IMMUTABLE_KEY && v.ColumnName == "sort_key" {
+			if v.Rule == doris.DORIS001_IMMUTABLE_KEY && v.ColumnName == "sort_key" && strings.Contains(strings.ToLower(v.Message), "cannot drop") {
 				sawDropRule = true
 			}
 		}
 		if !sawDropRule {
-			t.Fatalf("expected DORIS001_IMMUTABLE_KEY on dropped CLUSTER BY column sort_key, got %v", viols)
+			t.Fatalf("expected drop-specific DORIS001_IMMUTABLE_KEY on dropped CLUSTER BY column sort_key, got %v", viols)
 		}
 
 		// MODIFY COLUMN (type/length widening) blocked even though DORIS006 permits widening
@@ -962,69 +962,49 @@ UNIQUE KEY(id)
 DISTRIBUTED BY HASH(id) BUCKETS 4
 PROPERTIES (
     "enable_unique_key_merge_on_write" = "true",
-    "row_store_columns" = " `+"`id`"+`, MRN , note, body "
+    "row_store_columns" = "id,MRN,note,body"
 );`)
 		if viols := doris.LintSchema(valid); len(viols) != 0 {
-			t.Fatalf("expected 0 violations for valid row_store_columns (including STRING/TEXT/backticks), got %v", viols)
+			t.Fatalf("expected 0 violations for valid canonical row_store_columns, got %v", viols)
 		}
 
-		missing := mustParseSchema(t, `
-CREATE TABLE internal.tenant_a.rs_missing (
-    id VARCHAR(64) NOT NULL,
-    mrn VARCHAR(64)
-)
-UNIQUE KEY(id)
-DISTRIBUTED BY HASH(id) BUCKETS 4
-PROPERTIES ("row_store_columns" = "id, `+"`no_such_col`"+`");`)
-		viols := doris.LintSchema(missing)
-		if len(viols) != 1 || viols[0].Rule != doris.DORIS006_SAFE_TYPE_EVOLUTION || viols[0].ColumnName != "no_such_col" {
-			t.Fatalf("expected DORIS006_SAFE_TYPE_EVOLUTION for missing row_store_columns column, got %v", viols)
-		}
-
+		// Doris 4.2 PropertyAnalyzer.analyzeRowStoreColumns splits on "," without trimming spaces or backticks.
 		for _, tc := range []struct {
 			name    string
-			colType string
+			val     string
+			wantCol string
 		}{
-			{"array", "ARRAY<INT>"},
-			{"map", "MAP<VARCHAR(16), INT>"},
-			{"struct", "STRUCT<a:INT, b:VARCHAR(16)>"},
-			{"bitmap", "BITMAP"},
-			{"hll", "HLL"},
-			{"quantile_state", "QUANTILE_STATE"},
+			{"padded", "id, note", " note"},
+			{"backtick_quoted", "`id`,note", "`id`"},
+			{"missing", "id,no_such_col", "no_such_col"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				s := mustParseSchema(t, `
-CREATE TABLE internal.tenant_a.rs_bad (
+CREATE TABLE internal.tenant_a.rs_missing (
     id VARCHAR(64) NOT NULL,
-    c `+tc.colType+`
+    note VARCHAR(64)
 )
 UNIQUE KEY(id)
 DISTRIBUTED BY HASH(id) BUCKETS 4
-PROPERTIES ("row_store_columns" = "id, c");`)
+PROPERTIES ("row_store_columns" = "`+tc.val+`");`)
 				viols := doris.LintSchema(s)
-				if len(viols) != 1 || viols[0].Rule != doris.DORIS006_SAFE_TYPE_EVOLUTION || viols[0].ColumnName != "c" {
-					t.Fatalf("expected single DORIS006_SAFE_TYPE_EVOLUTION for %s in row_store_columns, got %v", tc.colType, viols)
+				if len(viols) != 1 || viols[0].Rule != doris.DORIS006_SAFE_TYPE_EVOLUTION || viols[0].ColumnName != tc.wantCol {
+					t.Fatalf("expected single DORIS006_SAFE_TYPE_EVOLUTION for %q (col=%q), got %v", tc.val, tc.wantCol, viols)
 				}
 			})
 		}
 
-		// VARIANT triggers both DORIS007 (forbidden column type) and DORIS006 (ineligible row_store_columns type).
-		variantSchema := mustParseSchema(t, `
-CREATE TABLE internal.tenant_a.rs_variant (
+		// Doris 4.2 allows non-scalar columns such as ARRAY in row_store_columns.
+		arrayOK := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.rs_array_ok (
     id VARCHAR(64) NOT NULL,
-    v VARIANT
+    c ARRAY<INT>
 )
 UNIQUE KEY(id)
 DISTRIBUTED BY HASH(id) BUCKETS 4
-PROPERTIES ("row_store_columns" = "id, v");`)
-		var sawRSVariant bool
-		for _, v := range doris.LintSchema(variantSchema) {
-			if v.Rule == doris.DORIS006_SAFE_TYPE_EVOLUTION && v.ColumnName == "v" {
-				sawRSVariant = true
-			}
-		}
-		if !sawRSVariant {
-			t.Fatalf("expected DORIS006_SAFE_TYPE_EVOLUTION for VARIANT in row_store_columns, got %v", doris.LintSchema(variantSchema))
+PROPERTIES ("row_store_columns" = "id,c");`)
+		if viols := doris.LintSchema(arrayOK); len(viols) != 0 {
+			t.Fatalf("expected 0 violations for ARRAY<INT> in row_store_columns, got %v", viols)
 		}
 	})
 
@@ -1037,7 +1017,7 @@ CREATE TABLE internal.tenant_a.rs_evo (
 )
 UNIQUE KEY(id)
 DISTRIBUTED BY HASH(id) BUCKETS 4
-PROPERTIES ("row_store_columns" = "id, mrn");`)
+PROPERTIES ("row_store_columns" = "id,mrn");`)
 		after := mustParseSchema(t, `
 CREATE TABLE internal.tenant_a.rs_evo (
     id VARCHAR(64) NOT NULL,
@@ -1045,7 +1025,7 @@ CREATE TABLE internal.tenant_a.rs_evo (
 )
 UNIQUE KEY(id)
 DISTRIBUTED BY HASH(id) BUCKETS 4
-PROPERTIES ("row_store_columns" = "id, mrn");`)
+PROPERTIES ("row_store_columns" = "id,mrn");`)
 
 		viols := doris.LintSchemaEvolution(before, after, doris.LintOptions{AllowDestructive: true})
 		var sawDropRS bool
@@ -1066,7 +1046,7 @@ CREATE TABLE internal.tenant_a.rs_evo (
 )
 UNIQUE KEY(id)
 DISTRIBUTED BY HASH(id) BUCKETS 4
-PROPERTIES ("row_store_columns" = "id, mrn");`)
+PROPERTIES ("row_store_columns" = "id,mrn");`)
 		if viols := doris.LintSchemaEvolution(before, dropUnrelated, doris.LintOptions{AllowDestructive: true}); len(viols) != 0 {
 			t.Fatalf("expected 0 violations dropping non-row-store column with AllowDestructive=true, got %v", viols)
 		}

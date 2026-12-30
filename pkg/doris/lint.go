@@ -113,15 +113,6 @@ func isIneligibleKeyOrHashType(upperType, rawType string) bool {
 		strings.HasPrefix(upperType, "AGG_STATE")
 }
 
-func isIneligibleRowStoreType(rawType string) bool {
-	upperType := NormalizeType(rawType)
-	return IsNonScalarColumnType(rawType) ||
-		upperType == "BITMAP" ||
-		upperType == "HLL" ||
-		upperType == "QUANTILE_STATE" ||
-		strings.HasPrefix(upperType, "AGG_STATE")
-}
-
 func parseColumnListProperty(raw string) []string {
 	if strings.TrimSpace(raw) == "" {
 		return nil
@@ -385,23 +376,21 @@ func lintTableKeyAndANN(t *TableDef, colByName map[string]*ColumnDef) []Violatio
 					Message:   `"row_store_columns" cannot be combined with "store_row_column" = "false"`,
 				})
 			}
-			for _, rsCol := range parseColumnListProperty(rsCols) {
-				col, exists := colByLower[strings.ToLower(rsCol)]
-				if !exists {
+			// Doris PropertyAnalyzer.analyzeRowStoreColumns splits on "," and compares
+			// entries case-insensitively without trimming whitespace or removing backticks.
+			seenRS := make(map[string]bool)
+			for _, rsCol := range strings.Split(rsCols, ",") {
+				key := strings.ToLower(rsCol)
+				if seenRS[key] {
+					continue
+				}
+				seenRS[key] = true
+				if _, exists := colByLower[key]; !exists {
 					violations = append(violations, Violation{
 						Rule:       DORIS006_SAFE_TYPE_EVOLUTION,
 						TableName:  tblName,
 						ColumnName: rsCol,
 						Message:    fmt.Sprintf(`"row_store_columns" column %q does not exist in table`, rsCol),
-					})
-					continue
-				}
-				if isIneligibleRowStoreType(col.Type) {
-					violations = append(violations, Violation{
-						Rule:       DORIS006_SAFE_TYPE_EVOLUTION,
-						TableName:  tblName,
-						ColumnName: col.Name,
-						Message:    fmt.Sprintf(`"row_store_columns" column %q uses ineligible complex type %s`, col.Name, col.Type),
 					})
 				}
 			}

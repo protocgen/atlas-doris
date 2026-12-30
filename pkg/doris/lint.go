@@ -113,12 +113,46 @@ func isIneligibleKeyOrHashType(upperType, rawType string) bool {
 		strings.HasPrefix(upperType, "AGG_STATE")
 }
 
+func isIneligibleRowStoreType(rawType string) bool {
+	upperType := NormalizeType(rawType)
+	return IsNonScalarColumnType(rawType) ||
+		upperType == "BITMAP" ||
+		upperType == "HLL" ||
+		upperType == "QUANTILE_STATE" ||
+		strings.HasPrefix(upperType, "AGG_STATE")
+}
+
+func parseColumnListProperty(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var cols []string
+	for _, part := range strings.Split(raw, ",") {
+		c := strings.Trim(strings.TrimSpace(part), "`")
+		if c == "" {
+			continue
+		}
+		key := strings.ToLower(c)
+		if !seen[key] {
+			seen[key] = true
+			cols = append(cols, c)
+		}
+	}
+	return cols
+}
+
 func lintTableKeyAndANN(t *TableDef, colByName map[string]*ColumnDef) []Violation {
 	if t == nil {
 		return nil
 	}
 	var violations []Violation
 	tblName := t.CanonicalName()
+
+	colByLower := make(map[string]*ColumnDef, len(colByName))
+	for k, v := range colByName {
+		colByLower[strings.ToLower(k)] = v
+	}
 
 	keyColSet := make(map[string]bool)
 	if t.Key != nil {
@@ -167,12 +201,20 @@ func lintTableKeyAndANN(t *TableDef, colByName map[string]*ColumnDef) []Violatio
 				Message:   `CLUSTER BY is only supported when "enable_unique_key_merge_on_write" is enabled`,
 			})
 		}
-		colByLower := make(map[string]*ColumnDef, len(colByName))
-		for k, v := range colByName {
-			colByLower[strings.ToLower(k)] = v
-		}
+		seenCluster := make(map[string]bool, len(t.ClusterBy))
 		for _, cc := range t.ClusterBy {
-			col, ok := colByLower[strings.ToLower(cc)]
+			ccLower := strings.ToLower(strings.Trim(strings.TrimSpace(cc), "`"))
+			if seenCluster[ccLower] {
+				violations = append(violations, Violation{
+					Rule:       DORIS001_IMMUTABLE_KEY,
+					TableName:  tblName,
+					ColumnName: cc,
+					Message:    fmt.Sprintf("CLUSTER BY contains duplicate column %q", cc),
+				})
+				continue
+			}
+			seenCluster[ccLower] = true
+			col, ok := colByLower[ccLower]
 			if !ok {
 				violations = append(violations, Violation{
 					Rule:       DORIS001_IMMUTABLE_KEY,
@@ -196,6 +238,28 @@ func lintTableKeyAndANN(t *TableDef, colByName map[string]*ColumnDef) []Violatio
 					TableName:  tblName,
 					ColumnName: cc,
 					Message:    fmt.Sprintf("CLUSTER BY column %q uses ineligible key type %s", cc, col.Type),
+				})
+			}
+		}
+		if t.Key != nil && t.Key.Kind == KeyUnique && len(t.Key.Columns) > 0 {
+			prefixLen := len(t.Key.Columns)
+			if len(t.ClusterBy) < prefixLen {
+				prefixLen = len(t.ClusterBy)
+			}
+			samePrefix := true
+			for i := 0; i < prefixLen; i++ {
+				kc := strings.ToLower(strings.Trim(strings.TrimSpace(t.Key.Columns[i]), "`"))
+				cc := strings.ToLower(strings.Trim(strings.TrimSpace(t.ClusterBy[i]), "`"))
+				if kc != cc {
+					samePrefix = false
+					break
+				}
+			}
+			if samePrefix {
+				violations = append(violations, Violation{
+					Rule:      DORIS001_IMMUTABLE_KEY,
+					TableName: tblName,
+					Message:   fmt.Sprintf("CLUSTER BY (%s) cannot share the leading prefix with UNIQUE KEY (%s): unique keys and order keys should be different", strings.Join(t.ClusterBy, ", "), strings.Join(t.Key.Columns, ", ")),
 				})
 			}
 		}
@@ -320,6 +384,26 @@ func lintTableKeyAndANN(t *TableDef, colByName map[string]*ColumnDef) []Violatio
 					TableName: tblName,
 					Message:   `"row_store_columns" cannot be combined with "store_row_column" = "false"`,
 				})
+			}
+			for _, rsCol := range parseColumnListProperty(rsCols) {
+				col, exists := colByLower[strings.ToLower(rsCol)]
+				if !exists {
+					violations = append(violations, Violation{
+						Rule:       DORIS006_SAFE_TYPE_EVOLUTION,
+						TableName:  tblName,
+						ColumnName: rsCol,
+						Message:    fmt.Sprintf(`"row_store_columns" column %q does not exist in table`, rsCol),
+					})
+					continue
+				}
+				if isIneligibleRowStoreType(col.Type) {
+					violations = append(violations, Violation{
+						Rule:       DORIS006_SAFE_TYPE_EVOLUTION,
+						TableName:  tblName,
+						ColumnName: col.Name,
+						Message:    fmt.Sprintf(`"row_store_columns" column %q uses ineligible complex type %s`, col.Name, col.Type),
+					})
+				}
 			}
 		}
 	}
@@ -531,12 +615,71 @@ func LintTableEvolution(before, after *TableDef, opts LintOptions) []Violation {
 	}
 
 	beforeColByName := make(map[string]*ColumnDef, len(before.Columns))
+	beforeColByLower := make(map[string]*ColumnDef, len(before.Columns))
 	for _, c := range before.Columns {
 		beforeColByName[c.Name] = c
+		beforeColByLower[strings.ToLower(c.Name)] = c
 	}
 	afterColByName := make(map[string]*ColumnDef, len(after.Columns))
+	afterColByLower := make(map[string]*ColumnDef, len(after.Columns))
 	for _, c := range after.Columns {
 		afterColByName[c.Name] = c
+		afterColByLower[strings.ToLower(c.Name)] = c
+	}
+
+	// DORIS001_IMMUTABLE_KEY: Block DROP COLUMN and MODIFY COLUMN (type/length/nullability)
+	// on any column listed in before.ClusterBy (even when AllowDestructive is true).
+	if len(before.ClusterBy) > 0 {
+		seenCB := make(map[string]bool, len(before.ClusterBy))
+		for _, cc := range before.ClusterBy {
+			ccLower := strings.ToLower(strings.Trim(strings.TrimSpace(cc), "`"))
+			if ccLower == "" || seenCB[ccLower] {
+				continue
+			}
+			seenCB[ccLower] = true
+			bc, existed := beforeColByLower[ccLower]
+			if !existed {
+				continue
+			}
+			ac, stillExists := afterColByLower[ccLower]
+			if !stillExists {
+				violations = append(violations, Violation{
+					Rule:       DORIS001_IMMUTABLE_KEY,
+					TableName:  tblName,
+					ColumnName: bc.Name,
+					Message:    fmt.Sprintf("cannot drop column %q because it is referenced by CLUSTER BY", bc.Name),
+				})
+				continue
+			}
+			if !TypesSemanticallyEqual(bc.Type, ac.Type) || bc.Nullable != ac.Nullable {
+				violations = append(violations, Violation{
+					Rule:       DORIS001_IMMUTABLE_KEY,
+					TableName:  tblName,
+					ColumnName: bc.Name,
+					Message:    fmt.Sprintf("cannot modify column %q (type %s->%s, nullable %v->%v) because it is referenced by CLUSTER BY", bc.Name, bc.Type, ac.Type, bc.Nullable, ac.Nullable),
+				})
+			}
+		}
+	}
+
+	// DORIS003_IMMUTABLE_DISTRIBUTION: Block dropping any column referenced by before's
+	// row_store_columns (even when AllowDestructive is true).
+	if before.IsDorisInternalTable() {
+		if rsRaw, ok := before.GetProperty("row_store_columns"); ok && strings.TrimSpace(rsRaw) != "" {
+			for _, rsCol := range parseColumnListProperty(rsRaw) {
+				rsLower := strings.ToLower(rsCol)
+				if _, existed := beforeColByLower[rsLower]; existed {
+					if _, stillExists := afterColByLower[rsLower]; !stillExists {
+						violations = append(violations, Violation{
+							Rule:       DORIS003_IMMUTABLE_DISTRIBUTION,
+							TableName:  tblName,
+							ColumnName: rsCol,
+							Message:    fmt.Sprintf("cannot drop column %q because it is referenced by row_store_columns", rsCol),
+						})
+					}
+				}
+			}
+		}
 	}
 
 	// DORIS004_NO_COLUMN_DROP: Block removing existing columns unless AllowDestructive is true.

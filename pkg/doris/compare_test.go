@@ -803,4 +803,272 @@ PROPERTIES ("enable_unique_key_merge_on_write" = "true");`)
 			t.Fatalf("expected 0 violations for case-insensitive identical CLUSTER BY, got %v", viols)
 		}
 	})
+
+	t.Run("static duplicate and prefix overlap", func(t *testing.T) {
+		dupCol := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.dup (
+    id VARCHAR(64) NOT NULL,
+    a VARCHAR(32) NOT NULL,
+    b VARCHAR(32) NOT NULL
+)
+UNIQUE KEY(id)
+CLUSTER BY(a, b, A)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES ("enable_unique_key_merge_on_write" = "true");`)
+		viols := doris.LintSchema(dupCol)
+		if len(viols) != 1 || viols[0].Rule != doris.DORIS001_IMMUTABLE_KEY || viols[0].ColumnName != "A" {
+			t.Fatalf("expected single DORIS001_IMMUTABLE_KEY for duplicate CLUSTER BY column, got %v", viols)
+		}
+
+		// Leading prefix equals UNIQUE KEY (shorter CLUSTER BY)
+		prefixShort := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.ps (
+    id VARCHAR(64) NOT NULL,
+    tenant_id VARCHAR(64) NOT NULL,
+    ts DATETIME NOT NULL
+)
+UNIQUE KEY(id, tenant_id)
+CLUSTER BY(ID)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES ("enable_unique_key_merge_on_write" = "true");`)
+		viols = doris.LintSchema(prefixShort)
+		if len(viols) != 1 || viols[0].Rule != doris.DORIS001_IMMUTABLE_KEY {
+			t.Fatalf("expected single DORIS001_IMMUTABLE_KEY for shorter prefix match, got %v", viols)
+		}
+
+		// Leading prefix equals UNIQUE KEY (longer CLUSTER BY)
+		prefixLong := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.pl (
+    id VARCHAR(64) NOT NULL,
+    tenant_id VARCHAR(64) NOT NULL,
+    ts DATETIME NOT NULL
+)
+UNIQUE KEY(id, tenant_id)
+CLUSTER BY(id, TENANT_ID, ts)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES ("enable_unique_key_merge_on_write" = "true");`)
+		viols = doris.LintSchema(prefixLong)
+		if len(viols) != 1 || viols[0].Rule != doris.DORIS001_IMMUTABLE_KEY {
+			t.Fatalf("expected single DORIS001_IMMUTABLE_KEY for longer prefix match, got %v", viols)
+		}
+
+		// Reordered UNIQUE KEY prefix is valid
+		reordered := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.ro (
+    id VARCHAR(64) NOT NULL,
+    tenant_id VARCHAR(64) NOT NULL
+)
+UNIQUE KEY(id, tenant_id)
+CLUSTER BY(tenant_id, id)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES ("enable_unique_key_merge_on_write" = "true");`)
+		if viols := doris.LintSchema(reordered); len(viols) != 0 {
+			t.Fatalf("expected 0 violations for reordered CLUSTER BY prefix, got %v", viols)
+		}
+	})
+
+	t.Run("evolution blocks drop and modify of cluster by columns", func(t *testing.T) {
+		base := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.cb_evo (
+    id VARCHAR(64) NOT NULL,
+    sort_key VARCHAR(32) NOT NULL,
+    payload VARCHAR(64)
+)
+UNIQUE KEY(id)
+CLUSTER BY(sort_key)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES ("enable_unique_key_merge_on_write" = "true");`)
+
+		// DROP COLUMN on CLUSTER BY column blocked even with AllowDestructive=true
+		dropped := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.cb_evo (
+    id VARCHAR(64) NOT NULL,
+    payload VARCHAR(64)
+)
+UNIQUE KEY(id)
+CLUSTER BY(sort_key)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES ("enable_unique_key_merge_on_write" = "true");`)
+		viols := doris.LintSchemaEvolution(base, dropped, doris.LintOptions{AllowDestructive: true})
+		var sawDropRule bool
+		for _, v := range viols {
+			if v.Rule == doris.DORIS001_IMMUTABLE_KEY && v.ColumnName == "sort_key" {
+				sawDropRule = true
+			}
+		}
+		if !sawDropRule {
+			t.Fatalf("expected DORIS001_IMMUTABLE_KEY on dropped CLUSTER BY column sort_key, got %v", viols)
+		}
+
+		// MODIFY COLUMN (type/length widening) blocked even though DORIS006 permits widening
+		widened := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.cb_evo (
+    id VARCHAR(64) NOT NULL,
+    sort_key VARCHAR(64) NOT NULL,
+    payload VARCHAR(64)
+)
+UNIQUE KEY(id)
+CLUSTER BY(sort_key)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES ("enable_unique_key_merge_on_write" = "true");`)
+		viols = doris.LintSchemaEvolution(base, widened, doris.LintOptions{})
+		if len(viols) != 1 || viols[0].Rule != doris.DORIS001_IMMUTABLE_KEY || viols[0].ColumnName != "sort_key" {
+			t.Fatalf("expected single DORIS001_IMMUTABLE_KEY for widening CLUSTER BY column, got %v", viols)
+		}
+
+		// MODIFY COLUMN (nullability change) blocked
+		nullable := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.cb_evo (
+    id VARCHAR(64) NOT NULL,
+    sort_key VARCHAR(32) NULL,
+    payload VARCHAR(64)
+)
+UNIQUE KEY(id)
+CLUSTER BY(sort_key)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES ("enable_unique_key_merge_on_write" = "true");`)
+		viols = doris.LintSchemaEvolution(base, nullable, doris.LintOptions{})
+		if len(viols) != 1 || viols[0].Rule != doris.DORIS001_IMMUTABLE_KEY || viols[0].ColumnName != "sort_key" {
+			t.Fatalf("expected single DORIS001_IMMUTABLE_KEY for nullability change on CLUSTER BY column, got %v", viols)
+		}
+
+		// Comment-only change on CLUSTER BY column allowed
+		commentOnly := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.cb_evo (
+    id VARCHAR(64) NOT NULL,
+    sort_key VARCHAR(32) NOT NULL COMMENT 'updated',
+    payload VARCHAR(64)
+)
+UNIQUE KEY(id)
+CLUSTER BY(sort_key)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES ("enable_unique_key_merge_on_write" = "true");`)
+		if viols := doris.LintSchemaEvolution(base, commentOnly, doris.LintOptions{}); len(viols) != 0 {
+			t.Fatalf("expected 0 violations for comment-only change on CLUSTER BY column, got %v", viols)
+		}
+	})
+}
+
+func TestLintTableAndEvolution_RowStoreColumns(t *testing.T) {
+	t.Run("static validation", func(t *testing.T) {
+		valid := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.rs_ok (
+    id VARCHAR(64) NOT NULL,
+    mrn VARCHAR(64),
+    note STRING,
+    body TEXT
+)
+UNIQUE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES (
+    "enable_unique_key_merge_on_write" = "true",
+    "row_store_columns" = " `+"`id`"+`, MRN , note, body "
+);`)
+		if viols := doris.LintSchema(valid); len(viols) != 0 {
+			t.Fatalf("expected 0 violations for valid row_store_columns (including STRING/TEXT/backticks), got %v", viols)
+		}
+
+		missing := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.rs_missing (
+    id VARCHAR(64) NOT NULL,
+    mrn VARCHAR(64)
+)
+UNIQUE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES ("row_store_columns" = "id, `+"`no_such_col`"+`");`)
+		viols := doris.LintSchema(missing)
+		if len(viols) != 1 || viols[0].Rule != doris.DORIS006_SAFE_TYPE_EVOLUTION || viols[0].ColumnName != "no_such_col" {
+			t.Fatalf("expected DORIS006_SAFE_TYPE_EVOLUTION for missing row_store_columns column, got %v", viols)
+		}
+
+		for _, tc := range []struct {
+			name    string
+			colType string
+		}{
+			{"array", "ARRAY<INT>"},
+			{"map", "MAP<VARCHAR(16), INT>"},
+			{"struct", "STRUCT<a:INT, b:VARCHAR(16)>"},
+			{"bitmap", "BITMAP"},
+			{"hll", "HLL"},
+			{"quantile_state", "QUANTILE_STATE"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.rs_bad (
+    id VARCHAR(64) NOT NULL,
+    c `+tc.colType+`
+)
+UNIQUE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES ("row_store_columns" = "id, c");`)
+				viols := doris.LintSchema(s)
+				if len(viols) != 1 || viols[0].Rule != doris.DORIS006_SAFE_TYPE_EVOLUTION || viols[0].ColumnName != "c" {
+					t.Fatalf("expected single DORIS006_SAFE_TYPE_EVOLUTION for %s in row_store_columns, got %v", tc.colType, viols)
+				}
+			})
+		}
+
+		// VARIANT triggers both DORIS007 (forbidden column type) and DORIS006 (ineligible row_store_columns type).
+		variantSchema := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.rs_variant (
+    id VARCHAR(64) NOT NULL,
+    v VARIANT
+)
+UNIQUE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES ("row_store_columns" = "id, v");`)
+		var sawRSVariant bool
+		for _, v := range doris.LintSchema(variantSchema) {
+			if v.Rule == doris.DORIS006_SAFE_TYPE_EVOLUTION && v.ColumnName == "v" {
+				sawRSVariant = true
+			}
+		}
+		if !sawRSVariant {
+			t.Fatalf("expected DORIS006_SAFE_TYPE_EVOLUTION for VARIANT in row_store_columns, got %v", doris.LintSchema(variantSchema))
+		}
+	})
+
+	t.Run("evolution blocks dropping row_store_columns column", func(t *testing.T) {
+		before := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.rs_evo (
+    id VARCHAR(64) NOT NULL,
+    mrn VARCHAR(64),
+    extra VARCHAR(64)
+)
+UNIQUE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES ("row_store_columns" = "id, mrn");`)
+		after := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.rs_evo (
+    id VARCHAR(64) NOT NULL,
+    extra VARCHAR(64)
+)
+UNIQUE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES ("row_store_columns" = "id, mrn");`)
+
+		viols := doris.LintSchemaEvolution(before, after, doris.LintOptions{AllowDestructive: true})
+		var sawDropRS bool
+		for _, v := range viols {
+			if v.Rule == doris.DORIS003_IMMUTABLE_DISTRIBUTION && v.ColumnName == "mrn" {
+				sawDropRS = true
+			}
+		}
+		if !sawDropRS {
+			t.Fatalf("expected DORIS003_IMMUTABLE_DISTRIBUTION when dropping row_store_columns column mrn, got %v", viols)
+		}
+
+		// Dropping a column NOT in row_store_columns is allowed when AllowDestructive=true.
+		dropUnrelated := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.rs_evo (
+    id VARCHAR(64) NOT NULL,
+    mrn VARCHAR(64)
+)
+UNIQUE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES ("row_store_columns" = "id, mrn");`)
+		if viols := doris.LintSchemaEvolution(before, dropUnrelated, doris.LintOptions{AllowDestructive: true}); len(viols) != 0 {
+			t.Fatalf("expected 0 violations dropping non-row-store column with AllowDestructive=true, got %v", viols)
+		}
+	})
 }

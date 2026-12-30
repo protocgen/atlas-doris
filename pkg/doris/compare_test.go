@@ -672,3 +672,135 @@ PROPERTIES (
 		t.Fatalf("expected at least 4 immutable property violations, got %d: %v", len(viols), viols)
 	}
 }
+
+func TestLintTableAndEvolution_ClusterBy(t *testing.T) {
+	t.Run("static validation", func(t *testing.T) {
+		valid := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.tw (
+    patient_id VARCHAR(64) NOT NULL,
+    trial_id VARCHAR(64) NOT NULL,
+    tab_bucket VARCHAR(32) NOT NULL
+)
+UNIQUE KEY(patient_id, trial_id)
+CLUSTER BY(trial_id, tab_bucket)
+DISTRIBUTED BY HASH(patient_id) BUCKETS 4
+PROPERTIES ("enable_unique_key_merge_on_write" = "true");`)
+		if viols := doris.LintSchema(valid); len(viols) != 0 {
+			t.Fatalf("expected 0 violations for valid CLUSTER BY on UNIQUE KEY MoW, got %v", viols)
+		}
+
+		dupTbl := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.ev (
+    patient_id VARCHAR(64) NOT NULL,
+    event_time DATETIME NOT NULL
+)
+DUPLICATE KEY(patient_id)
+CLUSTER BY(event_time)
+DISTRIBUTED BY HASH(patient_id) BUCKETS 4;`)
+		viols := doris.LintSchema(dupTbl)
+		if len(viols) != 1 || viols[0].Rule != doris.DORIS001_IMMUTABLE_KEY {
+			t.Fatalf("expected single DORIS001_IMMUTABLE_KEY for CLUSTER BY on DUPLICATE KEY, got %v", viols)
+		}
+
+		morTbl := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.mor (
+    id VARCHAR(64) NOT NULL,
+    sort_col VARCHAR(32) NOT NULL
+)
+UNIQUE KEY(id)
+CLUSTER BY(sort_col)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES ("enable_unique_key_merge_on_write" = "false");`)
+		viols = doris.LintSchema(morTbl)
+		if len(viols) != 1 || viols[0].Rule != doris.DORIS001_IMMUTABLE_KEY {
+			t.Fatalf("expected single DORIS001_IMMUTABLE_KEY for CLUSTER BY with MoW disabled, got %v", viols)
+		}
+
+		missingCol := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.mc (
+    id VARCHAR(64) NOT NULL,
+    sort_col VARCHAR(32) NOT NULL
+)
+UNIQUE KEY(id)
+CLUSTER BY(does_not_exist)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES ("enable_unique_key_merge_on_write" = "true");`)
+		viols = doris.LintSchema(missingCol)
+		if len(viols) != 1 || viols[0].Rule != doris.DORIS001_IMMUTABLE_KEY || viols[0].ColumnName != "does_not_exist" {
+			t.Fatalf("expected DORIS001_IMMUTABLE_KEY for missing CLUSTER BY column, got %v", viols)
+		}
+
+		floatCol := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.fc (
+    id VARCHAR(64) NOT NULL,
+    score DOUBLE NOT NULL
+)
+UNIQUE KEY(id)
+CLUSTER BY(score)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES ("enable_unique_key_merge_on_write" = "true");`)
+		viols = doris.LintSchema(floatCol)
+		if len(viols) != 1 || viols[0].Rule != doris.DORIS001_IMMUTABLE_KEY || viols[0].ColumnName != "score" {
+			t.Fatalf("expected DORIS001_IMMUTABLE_KEY for FLOAT/DOUBLE CLUSTER BY column, got %v", viols)
+		}
+	})
+
+	t.Run("evolution immutability", func(t *testing.T) {
+		noCB := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.t (
+    id VARCHAR(64) NOT NULL,
+    a VARCHAR(32) NOT NULL,
+    b VARCHAR(32) NOT NULL
+)
+UNIQUE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES ("enable_unique_key_merge_on_write" = "true");`)
+		cbAB := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.t (
+    id VARCHAR(64) NOT NULL,
+    a VARCHAR(32) NOT NULL,
+    b VARCHAR(32) NOT NULL
+)
+UNIQUE KEY(id)
+CLUSTER BY(a, b)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES ("enable_unique_key_merge_on_write" = "true");`)
+		cbBA := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.t (
+    id VARCHAR(64) NOT NULL,
+    a VARCHAR(32) NOT NULL,
+    b VARCHAR(32) NOT NULL
+)
+UNIQUE KEY(id)
+CLUSTER BY(b, a)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES ("enable_unique_key_merge_on_write" = "true");`)
+		cbUpper := mustParseSchema(t, `
+CREATE TABLE internal.tenant_a.t (
+    id VARCHAR(64) NOT NULL,
+    a VARCHAR(32) NOT NULL,
+    b VARCHAR(32) NOT NULL
+)
+UNIQUE KEY(id)
+CLUSTER BY(A, B)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES ("enable_unique_key_merge_on_write" = "true");`)
+
+		// Adding CLUSTER BY
+		if viols := doris.LintSchemaEvolution(noCB, cbAB, doris.LintOptions{}); len(viols) != 1 || viols[0].Rule != doris.DORIS001_IMMUTABLE_KEY {
+			t.Fatalf("expected DORIS001_IMMUTABLE_KEY when adding CLUSTER BY, got %v", viols)
+		}
+		// Removing CLUSTER BY
+		if viols := doris.LintSchemaEvolution(cbAB, noCB, doris.LintOptions{}); len(viols) != 1 || viols[0].Rule != doris.DORIS001_IMMUTABLE_KEY {
+			t.Fatalf("expected DORIS001_IMMUTABLE_KEY when removing CLUSTER BY, got %v", viols)
+		}
+		// Reordering CLUSTER BY
+		if viols := doris.LintSchemaEvolution(cbAB, cbBA, doris.LintOptions{}); len(viols) != 1 || viols[0].Rule != doris.DORIS001_IMMUTABLE_KEY {
+			t.Fatalf("expected DORIS001_IMMUTABLE_KEY when reordering CLUSTER BY, got %v", viols)
+		}
+		// Case-insensitive identical CLUSTER BY
+		if viols := doris.LintSchemaEvolution(cbAB, cbUpper, doris.LintOptions{}); len(viols) != 0 {
+			t.Fatalf("expected 0 violations for case-insensitive identical CLUSTER BY, got %v", viols)
+		}
+	})
+}
